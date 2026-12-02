@@ -41,6 +41,7 @@ app.get("/api/healthz", async () => {
     db_ms: Date.now() - t0,
     uptime_s: Math.floor(process.uptime()),
     mem_mb: Math.round(mem.rss / 1048576),
+    heap_mb: Math.round(mem.heapUsed / 1048576),
     ...sseStats(),
   };
 });
