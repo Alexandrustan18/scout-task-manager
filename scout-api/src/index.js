@@ -9,6 +9,7 @@ import { registerEventsRoutes, broadcast, sseStats } from "./events.js";
 import { scheduleSweep } from "./sweep.js";
 import { registerAdminRoutes } from "./admin.js";
 import { scheduleDailyTargetCheck, runDailyTargetCheck } from "./dailyTargets.js";
+import { startExternalIntake } from "./externalIntake.js";
 
 // bodyLimit 20MB: taskActivity/statusHistory/logs blobs can grow past Fastify's
 // default 1MB. Rejecting them 413 leaves clients stuck retrying forever.
@@ -62,6 +63,11 @@ app.listen({ port, host: "0.0.0.0" }).then(() => {
   console.log(`[scout-api] listening on ${port}`);
   scheduleSweep();
   scheduleDailyTargetCheck({ broadcast });
+  // Off unless enabled: needs the `intake` schema (intake-api/sql/001_intake.sql).
+  if (process.env.EXTERNAL_INTAKE === "1") {
+    startExternalIntake({ pool, broadcast });
+    console.log("[scout-api] external intake consumer on");
+  }
 }).catch((err) => {
   console.error("[scout-api] boot failure", err);
   process.exit(1);

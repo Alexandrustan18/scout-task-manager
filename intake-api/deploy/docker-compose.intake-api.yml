@@ -1,0 +1,63 @@
+# Standalone compose project, deliberately NOT merged with the Supabase compose
+# files: the service must stay off the Supabase network and reach the database
+# container only.
+#
+# Networks:
+#   intake_edge - ordinary bridge, only so the port can be published on loopback
+#                 for nginx.
+#   intake_db   - internal network shared with the database container alone.
+#                 Create it once and attach the database to it:
+#                   docker network create --internal intake_db
+#                   docker network connect --alias db intake_db supabase-db
+#                 The attachment survives restarts and reboots, but NOT a
+#                 re-creation of the supabase-db container; run the second
+#                 command again after one.
+name: intake
+services:
+  intake-api:
+    image: intake-api:local
+    build: ..
+    container_name: intake-api
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 128m
+    memswap_limit: 128m
+    environment:
+      PORT: "3040"
+      DATABASE_URL_FILE: /run/secrets/intake_db_url
+    secrets:
+      - intake_db_url
+    ports:
+      - "127.0.0.1:3040:3040"
+    networks:
+      - intake_edge
+      - intake_db
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3040/external/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+secrets:
+  intake_db_url:
+    # postgres://intake_writer:<password>@db:5432/postgres - owner 1000:1000, mode 400
+    file: /etc/intake-api/db_url
+
+networks:
+  intake_edge: {}
+  intake_db:
+    external: true
+    name: intake_db
