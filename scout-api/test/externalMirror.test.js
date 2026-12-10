@@ -53,6 +53,14 @@ test("comments: the caller's own are always shown, the team's only when the sour
   assert.deepEqual(shown.comments.map((c) => c.author + ": " + c.text), ["Mara P.: Lucrez la el", "Arona: Va rog rosu"]);
 });
 
+test("a task the team moved to Anulat reads as cancelled even without the client's marker", () => {
+  const s = buildTaskState({ task: task({ status: "Anulat", tags: ["arona-tasks"] }), record: RECORD, teamNames: {}, previous: null, now: NOW });
+  assert.equal(s.cancelled, true);
+  assert.equal(s.status, "Anulat");
+  assert.equal(s.finished_at, null);
+  assert.equal(s.picked_up_at, null, "cancelled before anyone started: never picked up");
+});
+
 test("cancelled, approved and deleted come from the task's tags and delete marker", () => {
   const s = buildTaskState({ task: task({ tags: ["arona-tasks", "anulat-client", "aprobat-client"], _deleted: true }), record: RECORD, teamNames: {}, previous: null, now: NOW });
   assert.deepEqual([s.cancelled, s.approved, s.deleted], [true, true, true]);

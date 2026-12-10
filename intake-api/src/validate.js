@@ -3,7 +3,8 @@
 
 export const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 // "Asteapta Arona": the team is blocked until the client answers.
-export const STATUSES = ["To Do", "In Progress", "Asteapta Arona", "Review", "Done"];
+// "Anulat": the task will not be worked on any more (a cancel moves it there).
+export const STATUSES = ["To Do", "In Progress", "Asteapta Arona", "Review", "Done", "Anulat"];
 const ALLOWED_FIELDS = ["title", "description", "links", "deadline", "priority", "external_id", "shop", "task_type"];
 
 const MAX_TITLE = 200;

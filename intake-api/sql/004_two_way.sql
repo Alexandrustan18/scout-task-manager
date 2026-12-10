@@ -417,6 +417,20 @@ begin
        where c.source = v_src.source and c.created_at > now() - interval '24 hours') >= v_src.daily_change_limit then
     return jsonb_build_object('result', 'quota_exceeded', 'source', v_src.source, 'retry_after', 3600);
   end if;
+  -- A cancelled task cannot be approved and finished work cannot be cancelled.
+  -- The copy in task_state can be a few seconds behind, so a cancel that is
+  -- still waiting to be applied counts as well.
+  if p_change->>'kind' = 'approve' and (
+       exists (select 1 from intake.task_state st
+                where st.task_id = v_task_id and (st.status = 'Anulat' or st.state->>'cancelled' = 'true'))
+       or exists (select 1 from intake.change_requests c
+                   where c.task_id = v_task_id and c.status = 'pending' and c.change->>'kind' = 'cancel')) then
+    return jsonb_build_object('result', 'task_cancelled', 'source', v_src.source);
+  end if;
+  if p_change->>'kind' = 'cancel' and exists (
+       select 1 from intake.task_state st where st.task_id = v_task_id and st.status = 'Done') then
+    return jsonb_build_object('result', 'task_done', 'source', v_src.source);
+  end if;
   -- Every change can add a comment to the task, so one task takes a bounded
   -- number of them over its whole life; refused ones do not count.
   if (select count(*) from intake.change_requests c

@@ -11,6 +11,9 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_COMMENTS = 200;
 export const CANCELLED_TAG = "anulat-client";
 export const APPROVED_TAG = "aprobat-client";
+// The status of a task that will not be worked on any more (cancelled by the
+// client through the API, or moved there by the team).
+export const CANCELLED_STATUS = "Anulat";
 
 function text(value, max = 500) {
   return typeof value === "string" ? value.slice(0, max) : "";
@@ -35,7 +38,7 @@ export function buildTaskState({ task, record, teamNames, previous, now }) {
   const tags = Array.isArray(task.tags) ? task.tags : [];
 
   let pickedUpAt = prev.picked_up_at || null;
-  if (!pickedUpAt && status && status !== "To Do") pickedUpAt = nowIso;
+  if (!pickedUpAt && status && status !== "To Do" && status !== CANCELLED_STATUS) pickedUpAt = nowIso;
   let finishedAt = null;
   if (status === "Done") finishedAt = prev.status === "Done" && prev.finished_at ? prev.finished_at : nowIso;
 
@@ -63,7 +66,7 @@ export function buildTaskState({ task, record, teamNames, previous, now }) {
     task_type: text(task.taskType, 100),
     links: (Array.isArray(task.links) ? task.links : []).filter(isHttpUrl).slice(0, 50),
     comments,
-    cancelled: tags.includes(CANCELLED_TAG),
+    cancelled: tags.includes(CANCELLED_TAG) || status === CANCELLED_STATUS,
     approved: tags.includes(APPROVED_TAG),
     deleted: task._deleted === true,
     created_at: text(task.createdAt, 40) || null,

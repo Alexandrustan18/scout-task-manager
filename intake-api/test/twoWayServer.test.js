@@ -128,7 +128,7 @@ test("options: the caller's shops and task types, plus priorities and statuses",
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), {
     shops: ["Grandia"], task_types: ["Landing Page"],
-    priorities: ["Low", "Normal", "High", "Urgent"], statuses: ["To Do", "In Progress", "Asteapta Arona", "Review", "Done"],
+    priorities: ["Low", "Normal", "High", "Urgent"], statuses: ["To Do", "In Progress", "Asteapta Arona", "Review", "Done", "Anulat"],
   });
 });
 
@@ -207,4 +207,15 @@ test("change: a task that already has too many changes answers 409 task_change_l
   const r = await s.call("POST", "/tasks/W-2580/comments", { text: "inca unul" });
   assert.equal(r.status, 409);
   assert.deepEqual(await r.json(), { error: "task_change_limit", max: 500 });
+});
+
+test("change: approving a cancelled task answers 409 task_cancelled; cancelling finished work answers 409 task_done", async (t) => {
+  const cancelled = await start(t, { submitChange: () => ({ result: "task_cancelled", source: "arona" }) });
+  const a = await cancelled.call("POST", "/tasks/W-2580/approve", {});
+  assert.equal(a.status, 409);
+  assert.deepEqual(await a.json(), { error: "task_cancelled" });
+  const done = await start(t, { submitChange: () => ({ result: "task_done", source: "arona" }) });
+  const c = await done.call("POST", "/tasks/W-2580/cancel", { reason: "x" });
+  assert.equal(c.status, 409);
+  assert.deepEqual(await c.json(), { error: "task_done" });
 });

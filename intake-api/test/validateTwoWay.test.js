@@ -92,3 +92,8 @@ test("the waiting-for-client status is a known status and a valid list filter", 
   assert.equal(r.ok, true);
   assert.equal(r.value.status, "Asteapta Arona");
 });
+
+test("Anulat is a status the client can read and filter by", () => {
+  assert.deepEqual(STATUSES, ["To Do", "In Progress", "Asteapta Arona", "Review", "Done", "Anulat"]);
+  assert.equal(validateListQuery(new URLSearchParams({ status: "Anulat" })).ok, true);
+});

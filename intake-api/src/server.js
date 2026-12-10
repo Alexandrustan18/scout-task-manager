@@ -149,6 +149,10 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
         return send(res, 404, { error: "not_found" });
       case "task_change_limit":
         return send(res, 409, { error: "task_change_limit", max: outcome.max });
+      case "task_cancelled":
+        return send(res, 409, { error: "task_cancelled" });
+      case "task_done":
+        return send(res, 409, { error: "task_done" });
       case "batch_too_large":
         return send(res, 422, { error: "batch_too_large", max: outcome.max });
       case "invalid_option":

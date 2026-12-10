@@ -466,6 +466,12 @@ var DEF_SHOPS = ["Grandia", "Bonhaus", "Casa Ofertelor", "Gento", "MagDeal", "Re
 // stops while a task is in it; external clients see it through the task API and webhook.
 var ST_WAIT = "Asteapta Arona";
 var STATUSES = ["To Do", "In Progress", ST_WAIT, "Review", "Done"];
+// ST_CANCEL: the task will not be worked on any more (cancelled by the client through the
+// task API, or moved there by the team). It is closed without counting as done: it has no
+// board column and stays out of the lists and counts unless the status filter asks for it.
+var ST_CANCEL = "Anulat";
+var ALL_STATUSES = STATUSES.concat([ST_CANCEL]);
+function stOpen(s) { return s !== "Done" && s !== ST_CANCEL; }
 var PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 var DEF_PLATFORMS = ["Meta Ads", "TikTok Ads", "Google Ads", "Shopify", "Creativ", "UGC", "Foto Produs", "Altele"];
 var DEF_TASK_TYPES = ["Ad Creation", "Product Launch", "Creative", "Copy", "Landing Page", "Tracking/Pixel", "Raportare", "General"];
@@ -474,9 +480,9 @@ var RECUR_OPTS = ["Zilnic", "Saptamanal", "Lunar"];
 var ROLES = ["admin", "pm", "member"];
 var COLORS = ["#16A34A", "#2563EB", "#DB2777", "#059669", "#D97706", "#7C3AED", "#EA580C", "#DC2626", "#0891B2", "#6366F1", "#EC4899", "#14B8A6"];
 var PC = { Low: "#94A3B8", Normal: "#2563EB", High: "#EA580C", Urgent: "#DC2626" };
-var SC = { "To Do": "#94A3B8", "In Progress": "#2563EB", "Asteapta Arona": "#7C3AED", Review: "#D97706", Done: "#16A34A" };
-var SBG = { "To Do": "#F8FAFC", "In Progress": "#EFF6FF", "Asteapta Arona": "#F5F3FF", Review: "#FFFBEB", Done: "#ECFDF5" };
-var SI = { "To Do": "o", "In Progress": "~", "Asteapta Arona": "!", Review: "?", Done: "*" };
+var SC = { "To Do": "#94A3B8", "In Progress": "#2563EB", "Asteapta Arona": "#7C3AED", Review: "#D97706", Done: "#16A34A", Anulat: "#64748B" };
+var SBG = { "To Do": "#F8FAFC", "In Progress": "#EFF6FF", "Asteapta Arona": "#F5F3FF", Review: "#FFFBEB", Done: "#ECFDF5", Anulat: "#F1F5F9" };
+var SI = { "To Do": "o", "In Progress": "~", "Asteapta Arona": "!", Review: "?", Done: "*", Anulat: "x" };
 var GR = "#0C7E3E";
 var _globalUserXP = {}; // shared ref for Av component to read levels
 
@@ -611,7 +617,7 @@ function isTm(i) { return i && ds(i) === TM; }
 function isP(i) { return i && ds(i) < TD; }
 function isF(i) { return i && ds(i) > TM; }
 function isOv(t) {
-  if (!t.deadline || t.status === "Done") return false;
+  if (!t.deadline || !stOpen(t.status)) return false;
   if (!isP(t.deadline)) return false;
   // Grace period: daca deadline-ul a fost IERI si e inainte de 09:00 azi, NU e overdue inca
   var now = new Date();
@@ -1880,7 +1886,7 @@ export default function App() {
       var already = {};
       try { var stored = localStorage.getItem(escalKey); if (stored) already = JSON.parse(stored); } catch(e) {}
       tasks.forEach(function(t) {
-        if (t.status === "Done" || t._campaignParent || !t.deadline) return;
+        if (!stOpen(t.status) || t._campaignParent || !t.deadline) return;
         var daysOver = Math.floor((now - new Date(t.deadline).getTime()) / 86400000);
         if (daysOver >= 5 && !already[t.id]) {
           var assigneeName = (team[t.assignee] || {}).name || t.assignee;
@@ -1927,13 +1933,13 @@ export default function App() {
       // Detect: user with 0 tasks for 3+ days (only non-admin)
       Object.keys(team).forEach(function(u2) {
         if (team[u2].role === "admin") return;
-        var userTasks = tasks.filter(function(t) { return t.assignee === u2 && t.status !== "Done"; });
+        var userTasks = tasks.filter(function(t) { return t.assignee === u2 && stOpen(t.status); });
         if (userTasks.length === 0) {
           found.push({ type: "idle_user", userId: u2, msg: (team[u2].name) + " - fara taskuri active", severity: "low" });
         }
       });
       // Detect: overdue spike (>30% tasks overdue)
-      var total = tasks.filter(function(t) { return t.status !== "Done"; }).length;
+      var total = tasks.filter(function(t) { return stOpen(t.status); }).length;
       var ovd = tasks.filter(function(t) { return isOv(t); }).length;
       if (total > 0 && (ovd / total) > 0.3) {
         found.push({ type: "overdue_spike", msg: ovd + " taskuri intarziate (" + Math.round((ovd/total)*100) + "% din total activ)", severity: "high" });
@@ -2036,7 +2042,7 @@ export default function App() {
         var cdt = new Date(); cdt.setDate(cdt.getDate() - cd);
         var cdStr = ds(cdt);
         var hadOverdueThatDay = tasks.some(function(t) {
-          return teamMembers2.includes(t.assignee) && t.deadline === cdStr && t.status !== "Done" && !t._campaignParent;
+          return teamMembers2.includes(t.assignee) && t.deadline === cdStr && stOpen(t.status) && !t._campaignParent;
         });
         if (!hadOverdueThatDay) cleanDays++; else break;
       }
@@ -2405,9 +2411,15 @@ export default function App() {
       return visUsers.includes(t.assignee) || visUsers.includes(t.createdBy);
     });
   }, [tasks, visUsers, user]);
+  // The board has no column and no status picker for cancelled tasks, so a status
+  // filter left on "Anulat" from the task list would show it empty.
+  useEffect(function() { if (page === "kanban" && statusF === ST_CANCEL) setStatusF("all"); }, [page, statusF]);
+  // The same list without cancelled tasks, for pages that show work to be done.
+  var visLive = useMemo(function() { return visTasks.filter(function(t) { return t.status !== ST_CANCEL; }); }, [visTasks]);
 
   var filtered = useMemo(function() {
     return visTasks.filter(function(t) {
+      if (t.status === ST_CANCEL && statusF !== ST_CANCEL) return false;
       if (statusF !== "all" && t.status !== statusF) return false;
       if (prioF !== "all" && t.priority !== prioF) return false;
       if (assignF !== "all" && t.assignee !== assignF) return false;
@@ -2438,7 +2450,7 @@ export default function App() {
   var grouped = useMemo(function() {
     var s = filtered.slice().sort(function(a, b) {
       var pOrder = { Urgent: 0, High: 1, Normal: 2, Low: 3 };
-      var sOrder = { "In Progress": 0, Review: 1, "To Do": 2, "Asteapta Arona": 3, Done: 4 };
+      var sOrder = { "In Progress": 0, Review: 1, "To Do": 2, "Asteapta Arona": 3, Done: 4, Anulat: 5 };
       if (sOrder[a.status] !== sOrder[b.status]) return sOrder[a.status] - sOrder[b.status];
       if (pOrder[a.priority] !== pOrder[b.priority]) return pOrder[a.priority] - pOrder[b.priority];
       if (!a.deadline && !b.deadline) return 0; if (!a.deadline) return 1; if (!b.deadline) return -1;
@@ -2449,7 +2461,7 @@ export default function App() {
   }, [filtered]);
 
   var getPerf = useCallback(function(u) {
-    var ut = tasks.filter(function(t) { return t.assignee === u; }); var tot = ut.length;
+    var ut = tasks.filter(function(t) { return t.assignee === u && t.status !== ST_CANCEL; }); var tot = ut.length;
     if (!tot) return { score: 0, done: 0, total: 0, active: 0, overdue: 0, review: 0, avgTime: 0 };
     var dn = ut.filter(function(t) { return t.status === "Done"; }).length;
     var ac = ut.filter(function(t) { return t.status === "In Progress"; }).length;
@@ -2530,7 +2542,7 @@ export default function App() {
       // DUPLICATE CHECK: warn if task with same title + shop + assignee exists
       var dupTitle = (t.title || "").trim().toLowerCase();
       var duplicates = tasks.filter(function(x) {
-        return !x._campaignParent && x.title && x.title.trim().toLowerCase() === dupTitle && x.shop === t.shop && x.status !== "Done";
+        return !x._campaignParent && x.title && x.title.trim().toLowerCase() === dupTitle && x.shop === t.shop && stOpen(x.status);
       });
       if (duplicates.length > 0 && !t._skipDupCheck) {
         if (!window.confirm("Atentie: Exista deja un task similar:\n\"" + duplicates[0].title + "\" (" + duplicates[0].shop + ", " + (duplicates[0].status) + ")\n\nVrei sa-l creezi oricum?")) return;
@@ -2661,7 +2673,16 @@ export default function App() {
     // CRITICAL: Build new tasks array and save IMMEDIATELY to Supabase (no debounce)
     // This prevents data loss when user refreshes quickly after marking Done
     // statusAt tracks status-change time separately so non-status edits in stale tabs cannot revert status (Bug 2 fix)
-    var newTasks = tasks.map(function(x) { return x.id === tid ? Object.assign({}, x, { status: st, updatedAt: ts(), statusAt: ts() }) : x; });
+    var newTasks = tasks.map(function(x) {
+      if (x.id !== tid) return x;
+      var patch = { status: st, updatedAt: ts(), statusAt: ts() };
+      // Moving a task out of "Anulat" reopens it: the client's cancel markers go away with the status.
+      if (x.status === ST_CANCEL && st !== ST_CANCEL) {
+        if (typeof x.title === "string" && x.title.indexOf("[ANULAT] ") === 0) patch.title = x.title.slice(9);
+        if (Array.isArray(x.tags)) patch.tags = x.tags.filter(function(g) { return g !== "anulat-client"; });
+      }
+      return Object.assign({}, x, patch);
+    });
     setTasks(newTasks);
 
     if (prevTask) { pushUndo("STATUS_CHANGE", { taskId: tid, title: prevTask.title, oldStatus: prevTask.status }); addLog("STATUS", "\"" + prevTask.title + "\" -> " + st); addActivity(tid, prevTask.title, "STATUS", prevTask.status + " -> " + st); }
@@ -2688,7 +2709,7 @@ export default function App() {
         return p;
       });
     }
-    if (st === "Done" || st === "To Do" || st === ST_WAIT) {
+    if (st === "Done" || st === "To Do" || st === ST_WAIT || st === ST_CANCEL) {
       // Bug 4 fix: read latest timer state INSIDE the setter callback (no stale closure)
       // and cap elapsed at 8 hours to prevent phantom inflation from abandoned timers.
       var capturedEl = 0;
@@ -2992,7 +3013,7 @@ export default function App() {
   var slaBreaches = useMemo(function() {
     var b = [];
     tasks.forEach(function(t) {
-      if (t.status === "Done" || !t.shop || !slas[t.shop]) return;
+      if (!stOpen(t.status) || !t.shop || !slas[t.shop]) return;
       var h = hDiff(t.createdAt, ts());
       if (h > slas[t.shop]) b.push({ task: t, hours: h, max: slas[t.shop] });
     });
@@ -3125,9 +3146,9 @@ export default function App() {
             var groupItems = g.items.map(function(id) { return navItems.find(function(x) { return x.id === id; }); }).filter(function(n) { return n && accessibleIds.includes(n.id); });
             if (groupItems.length === 0) return null;
             var renderItem = function(n) {
-              var myActiveCount = n.id === "tasks" ? visTasks.filter(function(t) { return t.assignee === user && t.status !== "Done"; }).length : null;
-              var pmOverdueCount = (n.id === "dashboard" && me.role === "pm") ? visTasks.filter(function(t) { return pmTeamMembers(user).includes(t.assignee) && isOv(t) && t.status !== "Done"; }).length : 0;
-              var adminOverdueCount = (n.id === "dashboard" && me.role === "admin") ? visTasks.filter(function(t) { return t.status !== "Done" && isOv(t); }).length : 0;
+              var myActiveCount = n.id === "tasks" ? visTasks.filter(function(t) { return t.assignee === user && stOpen(t.status); }).length : null;
+              var pmOverdueCount = (n.id === "dashboard" && me.role === "pm") ? visTasks.filter(function(t) { return pmTeamMembers(user).includes(t.assignee) && isOv(t) && stOpen(t.status); }).length : 0;
+              var adminOverdueCount = (n.id === "dashboard" && me.role === "admin") ? visTasks.filter(function(t) { return stOpen(t.status) && isOv(t); }).length : 0;
               var overdueCount = pmOverdueCount || adminOverdueCount;
               return <div key={n.id} style={S.navItem(page === n.id)} onClick={function() { setPage(n.id); setMobNav(false); }}>
                 <Ic d={n.icon} size={18} color={page === n.id ? "#4ADE80" : "#7A8BA0"} />
@@ -3231,11 +3252,11 @@ export default function App() {
           </Card>}
           {page === "dashboard" && me.role === "member" && <MemberDashboard me={me} user={user} allTasks={tasks} timers={timers} targets={targets} getPerf={getPerf} team={team} leaves={leaves} isMob={isMob} achievements={achievements} visUsers={visUsers} setPage={setPage} monthlyBonus={monthlyBonus} />}
           {page === "dashboard" && me.role === "pm" && <PMDashboard me={me} user={user} allTasks={tasks} timers={timers} targets={targets} getPerf={getPerf} team={team} leaves={leaves} isMob={isMob} achievements={achievements} visUsers={visUsers} setPage={setPage} monthlyBonus={monthlyBonus} penalties={penalties} pmTeamMembers={pmTeamMembers} />}
-          {page === "dashboard" && me.role === "admin" && <DashPage stats={stats} tasks={visTasks} team={team} visUsers={visUsers} sessions={sessions} timers={timers} getTS={getTS} getPerf={getPerf} isMob={isMob} onClickUser={setProfUser} targets={targets} loginTrack={loginTrack} allTasks={tasks} slaBreaches={slaBreaches} me={me} anomalies={anomalies} dailyChallenge={dailyChallenge} announcements={announcements} user={user} setAnnouncements={setAnnouncements} leaves={leaves} setPage={setPage} achievements={achievements} monthlyBonus={monthlyBonus} logs={logs} taskActivity={taskActivity} shops={shops} departments={departments} />}
+          {page === "dashboard" && me.role === "admin" && <DashPage stats={stats} tasks={visLive} team={team} visUsers={visUsers} sessions={sessions} timers={timers} getTS={getTS} getPerf={getPerf} isMob={isMob} onClickUser={setProfUser} targets={targets} loginTrack={loginTrack} allTasks={tasks} slaBreaches={slaBreaches} me={me} anomalies={anomalies} dailyChallenge={dailyChallenge} announcements={announcements} user={user} setAnnouncements={setAnnouncements} leaves={leaves} setPage={setPage} achievements={achievements} monthlyBonus={monthlyBonus} logs={logs} taskActivity={taskActivity} shops={shops} departments={departments} />}
           {page === "birdseye" && <BirdsEyePage tasks={tasks} team={team} timers={timers} getTS={getTS} isMob={isMob} sessions={sessions} anomalies={anomalies} />}
           {page === "tasks" && <TasksPage fProps={fProps} grouped={grouped} filtered={filtered} user={user} team={team} onEdit={function(t) { setEditTask(t); setShowAdd(true); }} onView={setViewTask} onDel={delTask} onDup={dupTask} onChgSt={chgSt} isMob={isMob} timers={timers} getTS={getTS} togTimer={togTimer} bulkMode={bulkMode} selectedTasks={selectedTasks} toggleSel={toggleSel} canEdit={canEdit} canDelete={canDelete} onExplode={explodeCampaign} tasks={tasks} visTasks={visTasks} />}
           {page === "kanban" && <KanbanPage fProps={fProps} tasks={filtered} user={user} team={team} onView={setViewTask} onEdit={function(t) { setEditTask(t); setShowAdd(true); }} onDel={delTask} onDup={dupTask} onChgSt={chgSt} dragId={dragId} setDragId={setDragId} handleDrop={handleDrop} isMob={isMob} timers={timers} getTS={getTS} togTimer={togTimer} />}
-          {page === "calendar" && <CalendarPage tasks={visTasks} user={user} team={team} calDate={calDate} setCalDate={setCalDate} onView={setViewTask} isMob={isMob} me={me} />}
+          {page === "calendar" && <CalendarPage tasks={visLive} user={user} team={team} calDate={calDate} setCalDate={setCalDate} onView={setViewTask} isMob={isMob} me={me} />}
           {page === "targets" && <TargetsPage targets={targets} setTargets={setTargets} team={team} tasks={tasks} timers={timers} canEdit={canCreate} visUsers={visUsers} taskTypes={taskTypes} departments={departments} leaves={leaves} />}
           {page === "templates" && <TemplatesPage templates={templates} setTemplates={setTemplates} canEdit={canCreate} isAdmin={isAdmin} shops={shops} onCreateFromTpl={function(tpl) { setEditTask({ title: tpl.name, description: tpl.description, shop: tpl.shop || "", subtasks: tpl.subtasks.map(function(s) { return { id: gid(), text: s, done: false }; }) }); setShowAdd(true); }} />}
           {page === "recurring" && <RecurringPage recurringTasks={recurringTasks} setRecurringTasks={setRecurringTasks} team={team} assUsers={assUsers} shops={shops} departments={departments} canEdit={canCreate} />}
@@ -3247,7 +3268,7 @@ export default function App() {
           {page === "pipeline" && <PipelinePage pipelineRules={pipelineRules} setPipelineRules={setPipelineRules} team={team} assUsers={assUsers} shops={shops} taskTypes={taskTypes} departments={departments} platforms={platforms} addLog={addLog} />}
           {page === "league" && <LeaguePage allTasks={tasks} team={team} user={user} me={me} timers={timers} targets={targets} achievements={achievements} visUsers={visUsers} isMob={isMob} monthlyBonus={monthlyBonus} setMonthlyBonus={setMonthlyBonus} userXP={userXP} />}
           {page === "leagueMonthly" && <MonthlyLeaguePage allTasks={tasks} team={team} user={user} me={me} targets={targets} achievements={achievements} visUsers={visUsers} isMob={isMob} monthlyBonus={monthlyBonus} setMonthlyBonus={setMonthlyBonus} userXP={userXP} leagueArchive={leagueArchive} setLeagueArchive={setLeagueArchive} addLog={addLog} />}
-          {page === "workload" && <WorkPage users={visUsers} team={team} tasks={visTasks} getPerf={getPerf} timers={timers} getTS={getTS} isMob={isMob} onClickUser={setProfUser} />}
+          {page === "workload" && <WorkPage users={visUsers} team={team} tasks={visLive} getPerf={getPerf} timers={timers} getTS={getTS} isMob={isMob} onClickUser={setProfUser} />}
           {page === "team" && <TeamPage users={visUsers} team={team} sessions={sessions} getPerf={getPerf} isMob={isMob} onClickUser={setProfUser} />}
           {page === "performance" && <PerfPage users={visUsers} team={team} getPerf={getPerf} isMob={isMob} />}
           {page === "digest" && <DigestPage team={team} tasks={tasks} timers={timers} getPerf={getPerf} visUsers={visUsers} isMob={isMob} />}
@@ -3430,7 +3451,7 @@ function FiltersBar({ stats, dateF, setDateF, statusF, setStatusF, prioF, setPri
   return <div>
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>{chips.map(function(c) { return <button key={c.id} onClick={function() { setDateF(c.id); }} style={Object.assign({}, S.chip, { background: dateF === c.id ? GR : "#F1F5F9", color: dateF === c.id ? "#fff" : "#475569", fontWeight: dateF === c.id ? 600 : 400 })}>{c.l}{c.n > 0 && <span style={{ marginLeft: 4, fontSize: 10, opacity: 0.8 }}>({c.n})</span>}</button>; })}</div>
     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16, alignItems: "center" }}>
-      {!noStatus && <select style={S.fSel} value={statusF} onChange={function(e) { setStatusF(e.target.value); }}><option value="all">Status: Toate</option>{STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>}
+      {!noStatus && <select style={S.fSel} value={statusF} onChange={function(e) { setStatusF(e.target.value); }}><option value="all">Status: Toate</option>{ALL_STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>}
       <select style={S.fSel} value={prioF} onChange={function(e) { setPrioF(e.target.value); }}><option value="all">Prioritate: Toate</option>{PRIORITIES.map(function(p) { return <option key={p} value={p}>{p}</option>; })}</select>
       <select style={S.fSel} value={assignF} onChange={function(e) { setAssignF(e.target.value); }}><option value="all">Persoana: Toti</option>{visUsers.filter(function(u) { return u !== "admin"; }).map(function(u) { return <option key={u} value={u}>{(team[u] || {}).name || u}</option>; })}</select>
       <select style={S.fSel} value={shopF} onChange={function(e) { setShopF(e.target.value); }}><option value="all">Magazin: Toate</option>{shops.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>
@@ -3481,8 +3502,8 @@ function PMDashboard({ me, user, allTasks, timers, targets, getPerf, team, leave
   var teamUsers = (pmTeamMembers ? pmTeamMembers(user) : (me.team || [])).filter(function(u) { return team[u]; });
   var teamTasks = allTasks.filter(function(t) { return teamUsers.includes(t.assignee) && !t._campaignParent && !t._deleted; });
   var teamDoneToday = teamTasks.filter(function(t) { return t.status === "Done" && t.updatedAt && ds(t.updatedAt) === TD; }).length;
-  var teamActive = teamTasks.filter(function(t) { return t.status !== "Done"; });
-  var teamOverdue = teamTasks.filter(function(t) { return t.status !== "Done" && isOv(t); });
+  var teamActive = teamTasks.filter(function(t) { return stOpen(t.status); });
+  var teamOverdue = teamTasks.filter(function(t) { return stOpen(t.status) && isOv(t); });
   var teamInProg = teamTasks.filter(function(t) { return t.status === "In Progress"; });
 
   // Yesterday
@@ -3506,15 +3527,15 @@ function PMDashboard({ me, user, allTasks, timers, targets, getPerf, team, leave
     var uTasks = teamTasks.filter(function(t) { return t.assignee === u; });
     var uDoneWeek = uTasks.filter(function(t) { return t.status === "Done" && t.updatedAt && new Date(t.updatedAt) >= weekAgo; }).length;
     var uDoneToday = uTasks.filter(function(t) { return t.status === "Done" && t.updatedAt && ds(t.updatedAt) === TD; }).length;
-    var uActive = uTasks.filter(function(t) { return t.status !== "Done"; }).length;
-    var uOverdue = uTasks.filter(function(t) { return t.status !== "Done" && isOv(t); }).length;
+    var uActive = uTasks.filter(function(t) { return stOpen(t.status); }).length;
+    var uOverdue = uTasks.filter(function(t) { return stOpen(t.status) && isOv(t); }).length;
     var uTarget = targets.find(function(tg) { return tg.userId === u && tg.active !== false; });
     var perf = getPerf(u);
     // Feature 4: Negative streak - consecutive days with overdue tasks
     var negStreak = 0;
     if (uOverdue > 0) {
       var oldestOverdue = null;
-      uTasks.filter(function(t) { return t.status !== "Done" && isOv(t); }).forEach(function(t) {
+      uTasks.filter(function(t) { return stOpen(t.status) && isOv(t); }).forEach(function(t) {
         var dlDate = new Date(t.deadline).getTime();
         if (!oldestOverdue || dlDate < oldestOverdue) oldestOverdue = dlDate;
       });
@@ -3527,7 +3548,7 @@ function PMDashboard({ me, user, allTasks, timers, targets, getPerf, team, leave
   // Blockers in team
   var now = Date.now();
   var teamBlockers = teamTasks.filter(function(t) {
-    if (t.status === "Done") return false;
+    if (!stOpen(t.status)) return false;
     var lastUpdate = new Date(t.updatedAt || t.createdAt).getTime();
     return (now - lastUpdate) / 3600000 > 48;
   }).slice(0, 5);
@@ -3617,7 +3638,7 @@ function PMDashboard({ me, user, allTasks, timers, targets, getPerf, team, leave
         userPerf.forEach(function(up) {
           if (up.onLeave) return;
           if (up.overdue > 0) {
-            var ovTasks = teamTasks.filter(function(t2) { return t2.assignee === up.user && isOv(t2) && t2.status !== "Done"; });
+            var ovTasks = teamTasks.filter(function(t2) { return t2.assignee === up.user && isOv(t2) && stOpen(t2.status); });
             var maxDays = 0;
             ovTasks.forEach(function(ot) { var d = Math.floor((Date.now() - new Date(ot.deadline).getTime()) / 86400000); if (d > maxDays) maxDays = d; });
             alerts.push({ type: "overdue", user: up.user, name: up.name, color: up.color, count: up.overdue, maxDays: maxDays, tasks: ovTasks, severity: maxDays >= 3 ? "critical" : maxDays >= 1 ? "warning" : "info" });
@@ -3677,7 +3698,7 @@ function PMDashboard({ me, user, allTasks, timers, targets, getPerf, team, leave
 
         var lastWeekTasks = teamTasks.filter(function(t2) { return t2.status === "Done" && t2.updatedAt && ds(t2.updatedAt) >= lastMondayStr && ds(t2.updatedAt) <= lastFridayStr; });
         var thisWeekTasks = teamTasks.filter(function(t2) { return t2.status === "Done" && t2.updatedAt && ds(t2.updatedAt) >= thisMondayStr; });
-        var lastWeekOverdue = teamTasks.filter(function(t2) { return t2.deadline >= lastMondayStr && t2.deadline <= lastFridayStr && t2.status !== "Done" && isOv(t2); }).length;
+        var lastWeekOverdue = teamTasks.filter(function(t2) { return t2.deadline >= lastMondayStr && t2.deadline <= lastFridayStr && stOpen(t2.status) && isOv(t2); }).length;
         var lastWeekOnTime = lastWeekTasks.filter(function(t2) { return !t2.deadline || ds(t2.updatedAt) <= t2.deadline; }).length;
         var onTimePct = lastWeekTasks.length > 0 ? Math.round((lastWeekOnTime / lastWeekTasks.length) * 100) : 0;
         var weekDelta = lastWeekTasks.length > 0 ? Math.round(((thisWeekTasks.length - lastWeekTasks.length) / lastWeekTasks.length) * 100) : (thisWeekTasks.length > 0 ? 100 : 0);
@@ -3856,8 +3877,8 @@ function MemberDashboard({ me, user, allTasks, timers, targets, getPerf, team, l
   var toggleMem = function(k) { setMemLayout(function(p) { var n = Object.assign({}, p); n[k] = !n[k]; return n; }); };
   var myTasks = allTasks.filter(function(t) { return t.assignee === user && !t._campaignParent && !t._deleted; });
   var todayDone = myTasks.filter(function(t) { return t.status === "Done" && t.updatedAt && ds(t.updatedAt) === TD; }).length;
-  var activeTasks = myTasks.filter(function(t) { return t.status !== "Done"; });
-  var overdueTasks = myTasks.filter(function(t) { return t.status !== "Done" && isOv(t); });
+  var activeTasks = myTasks.filter(function(t) { return stOpen(t.status); });
+  var overdueTasks = myTasks.filter(function(t) { return stOpen(t.status) && isOv(t); });
   var todoCount = myTasks.filter(function(t) { return t.status === "To Do"; }).length;
   var inProgCount = myTasks.filter(function(t) { return t.status === "In Progress"; }).length;
   var reviewCount = myTasks.filter(function(t) { return t.status === "Review"; }).length;
@@ -4101,8 +4122,8 @@ function MemberDashboard({ me, user, allTasks, timers, targets, getPerf, team, l
 
     {/* Feature 3: Deadline approaching warning */}
     {(function() {
-      var deadlineToday = activeTasks.filter(function(t) { return isTd(t.deadline) && t.status !== "Done"; });
-      var deadlineTomorrow = activeTasks.filter(function(t) { return isTm(t.deadline) && t.status !== "Done"; });
+      var deadlineToday = activeTasks.filter(function(t) { return isTd(t.deadline) && stOpen(t.status); });
+      var deadlineTomorrow = activeTasks.filter(function(t) { return isTm(t.deadline) && stOpen(t.status); });
       if (deadlineToday.length === 0 && deadlineTomorrow.length === 0) return null;
       return <Card style={{ marginBottom: 12, border: "1px solid " + (deadlineToday.length > 0 ? "#FECACA" : "#FDE68A"), background: deadlineToday.length > 0 ? "#FEF2F2" : "#FEFCE8" }}>
         {deadlineToday.length > 0 && <div style={{ marginBottom: deadlineTomorrow.length > 0 ? 10 : 0 }}>
@@ -4177,7 +4198,7 @@ function TaskDetailModal({ title, color, tasks, team, onClose, setPage }) {
                 {t.shop && <span style={{ color: GR, fontWeight: 600 }}>{t.shop}</span>}
                 <Badge bg={SBG[t.status] || "#F1F5F9"} color={SC[t.status] || "#64748B"}>{t.status}</Badge>
                 {t.deadline && <span style={{ color: isOv(t) ? "#DC2626" : "#94A3B8" }}>Deadline: {fd(t.deadline)}</span>}
-                {days > 0 && t.status !== "Done" && <span style={{ color: "#94A3B8" }}>(acum {days}z)</span>}
+                {days > 0 && stOpen(t.status) && <span style={{ color: "#94A3B8" }}>(acum {days}z)</span>}
               </div>
             </div>
           </div>;
@@ -4206,7 +4227,7 @@ function AdminInsights({ allTasks, team, visUsers, timers, isMob, setPage }) {
 
   // === Platform breakdown ===
   var platformCount = {};
-  allTasks.forEach(function(t) { if (t.status !== "Done" && !t._campaignParent) { var p = t.platform || "Alta"; platformCount[p] = (platformCount[p] || 0) + 1; } });
+  allTasks.forEach(function(t) { if (stOpen(t.status) && !t._campaignParent) { var p = t.platform || "Alta"; platformCount[p] = (platformCount[p] || 0) + 1; } });
   var platformData = Object.keys(platformCount).map(function(k) { return { label: k, value: platformCount[k] }; }).sort(function(a, b) { return b.value - a.value; }).slice(0, 6);
   var totalPlatform = platformData.reduce(function(acc, p) { return acc + p.value; }, 0);
 
@@ -4233,15 +4254,15 @@ function AdminInsights({ allTasks, team, visUsers, timers, isMob, setPage }) {
   // === Blockers (stuck > 48h in same status) ===
   var now = Date.now();
   var blockers = allTasks.filter(function(t) {
-    if (t.status === "Done" || t._campaignParent) return false;
+    if (!stOpen(t.status) || t._campaignParent) return false;
     var lastUpdate = new Date(t.updatedAt || t.createdAt).getTime();
     var hoursStuck = (now - lastUpdate) / 3600000;
     return hoursStuck > 48;
   }).sort(function(a, b) { return new Date(a.updatedAt || a.createdAt).getTime() - new Date(b.updatedAt || b.createdAt).getTime(); }).slice(0, 5);
 
   // === Overdue alert ===
-  var overdueAll = allTasks.filter(function(t) { return t.status !== "Done" && !t._campaignParent && isP(t.deadline); });
-  var urgentAll = allTasks.filter(function(t) { return t.priority === "Urgent" && t.status !== "Done" && !t._campaignParent; });
+  var overdueAll = allTasks.filter(function(t) { return stOpen(t.status) && !t._campaignParent && isP(t.deadline); });
+  var urgentAll = allTasks.filter(function(t) { return t.priority === "Urgent" && stOpen(t.status) && !t._campaignParent; });
 
   // === Avg time per type (from timers) ===
   var typeTimeMap = {};
@@ -4598,7 +4619,7 @@ function DashPage({ stats, tasks, team, visUsers, sessions, timers, getTS, getPe
     var userTargets = (targets || []).filter(function(tgt) { return tgt.userId === u; });
     var todayDone = allTasks.filter(function(t) { return t.assignee === u && t.status === "Done" && t.updatedAt && ds(t.updatedAt) === TD; }).length;
     var workingTasks = rangeUt.filter(function(t) { return t.status === "In Progress"; });
-    var assignedTasks = rangeUt.filter(function(t) { return t.status !== "Done"; });
+    var assignedTasks = rangeUt.filter(function(t) { return stOpen(t.status); });
     return { key: u, name: team[u].name, color: team[u].color, role: team[u].role, online: on, act: act, perf: getPerf(u), total: ut.length, firstLogin: todayLogin ? todayLogin.first : null, lastLogin: todayLogin ? todayLogin.last : null, hasLoggedToday: !!todayLogin, assignedTasks: assignedTasks, workingTasks: workingTasks, doneTasks: rangeUt.filter(function(t) { return t.status === "Done"; }), userTargets: userTargets, todayDone: todayDone, rangeDone: rangeUt.filter(function(t) { return t.status === "Done"; }).length };
   });
 
@@ -4732,7 +4753,7 @@ function DashPage({ stats, tasks, team, visUsers, sessions, timers, getTS, getPe
           var aziOverdue = todayAll.filter(function(t) { return isOv(t); }).length;
           var ieriDone = todayAll.filter(function(t) { return t.status === "Done" && t.updatedAt && ds(t.updatedAt) === YESTERDAY; }).length;
           var ieriCreated = todayAll.filter(function(t) { return t.createdAt && ds(t.createdAt) === YESTERDAY; }).length;
-          var ieriOv = todayAll.filter(function(t) { return t.deadline === YESTERDAY && t.status !== "Done"; }).length;
+          var ieriOv = todayAll.filter(function(t) { return t.deadline === YESTERDAY && stOpen(t.status); }).length;
           var renderDelta = function(a2, b2) { var d2 = a2 - b2; return d2 === 0 ? <span style={{ color: "#94A3B8" }}>-</span> : <span style={{ color: d2 > 0 ? GR : "#DC2626", fontWeight: 700 }}>{d2 > 0 ? "+" : ""}{d2}</span>; };
           return <Card>
             <div style={{ fontSize: 13, fontWeight: 700, color: "#1E293B", marginBottom: 12 }}>Azi vs Ieri</div>
@@ -4835,7 +4856,7 @@ function DashPage({ stats, tasks, team, visUsers, sessions, timers, getTS, getPe
 
         // ═══ WORKLOAD HEATMAP ═══
         if (id === "workloadMap") {
-          var wlD2 = visUsers.filter(function(u) { return team[u] && team[u].role !== "admin"; }).map(function(u) { var ac2 = allTasks.filter(function(t) { return t.assignee === u && t.status !== "Done" && !t._campaignParent; }).length; var ov2 = allTasks.filter(function(t) { return t.assignee === u && isOv(t) && !t._campaignParent; }).length; var dt2 = allTasks.filter(function(t) { return t.assignee === u && t.status === "Done" && t.updatedAt && ds(t.updatedAt) === TD && !t._campaignParent; }).length; var st2 = ac2 > 8 ? "overloaded" : ac2 > 4 ? "busy" : ac2 > 0 ? "normal" : "free"; return { user: u, name: (team[u] || {}).name, color: (team[u] || {}).color, active: ac2, overdue: ov2, doneToday: dt2, status: st2 }; }).sort(function(a2, b2) { return b2.active - a2.active; });
+          var wlD2 = visUsers.filter(function(u) { return team[u] && team[u].role !== "admin"; }).map(function(u) { var ac2 = allTasks.filter(function(t) { return t.assignee === u && stOpen(t.status) && !t._campaignParent; }).length; var ov2 = allTasks.filter(function(t) { return t.assignee === u && isOv(t) && !t._campaignParent; }).length; var dt2 = allTasks.filter(function(t) { return t.assignee === u && t.status === "Done" && t.updatedAt && ds(t.updatedAt) === TD && !t._campaignParent; }).length; var st2 = ac2 > 8 ? "overloaded" : ac2 > 4 ? "busy" : ac2 > 0 ? "normal" : "free"; return { user: u, name: (team[u] || {}).name, color: (team[u] || {}).color, active: ac2, overdue: ov2, doneToday: dt2, status: st2 }; }).sort(function(a2, b2) { return b2.active - a2.active; });
           var stCl = { overloaded: "#DC2626", busy: "#D97706", normal: "#2563EB", free: "#94A3B8" };
           var stLb = { overloaded: "Overloaded", busy: "Busy", normal: "Normal", free: "Liber" };
           return <Card>
@@ -4870,7 +4891,7 @@ function DashPage({ stats, tasks, team, visUsers, sessions, timers, getTS, getPe
             var shTasks = allTasks.filter(function(t2) { return t2.shop === sh && !t2._campaignParent; });
             if (shTasks.length === 0) return null;
             var shDone = shTasks.filter(function(t2) { return t2.status === "Done"; });
-            var shActive = shTasks.filter(function(t2) { return t2.status !== "Done"; });
+            var shActive = shTasks.filter(function(t2) { return stOpen(t2.status); });
             var shOverdue = shActive.filter(function(t2) { return isOv(t2); });
             var onTime = shDone.filter(function(t2) { return !t2.deadline || (t2.updatedAt && ds(t2.updatedAt) <= t2.deadline); }).length;
             var onTimePct = shDone.length > 0 ? Math.round((onTime / shDone.length) * 100) : 0;
@@ -4915,16 +4936,16 @@ function DashPage({ stats, tasks, team, visUsers, sessions, timers, getTS, getPe
 
         if (id === "deptWorkload") {
           var depts2 = departments || DEF_DEPARTMENTS;
-          var totalActive2 = allTasks.filter(function(t2) { return t2.status !== "Done" && !t2._campaignParent; }).length;
+          var totalActive2 = allTasks.filter(function(t2) { return stOpen(t2.status) && !t2._campaignParent; }).length;
           var deptData2 = depts2.map(function(dp) {
             var dpTasks = allTasks.filter(function(t2) { return t2.department === dp && !t2._campaignParent; });
-            var dpActive = dpTasks.filter(function(t2) { return t2.status !== "Done"; }).length;
+            var dpActive = dpTasks.filter(function(t2) { return stOpen(t2.status); }).length;
             var dpDone = dpTasks.filter(function(t2) { return t2.status === "Done"; }).length;
             var dpOverdue = dpTasks.filter(function(t2) { return isOv(t2); }).length;
             var dpDoneToday = dpTasks.filter(function(t2) { return t2.status === "Done" && t2.updatedAt && ds(t2.updatedAt) === TD; }).length;
             // Workers in this dept
             var dpWorkers = {};
-            dpTasks.filter(function(t2) { return t2.status !== "Done"; }).forEach(function(t2) { if (t2.assignee && team[t2.assignee]) dpWorkers[t2.assignee] = (dpWorkers[t2.assignee] || 0) + 1; });
+            dpTasks.filter(function(t2) { return stOpen(t2.status); }).forEach(function(t2) { if (t2.assignee && team[t2.assignee]) dpWorkers[t2.assignee] = (dpWorkers[t2.assignee] || 0) + 1; });
             var pctCapacity = totalActive2 > 0 ? Math.round((dpActive / totalActive2) * 100) : 0;
             return { dept: dp, active: dpActive, done: dpDone, overdue: dpOverdue, doneToday: dpDoneToday, workers: dpWorkers, pctCapacity: pctCapacity };
           }).filter(function(d) { return d.active > 0 || d.done > 0; }).sort(function(a2, b2) { return b2.active - a2.active; });
@@ -5007,7 +5028,7 @@ function DashPage({ stats, tasks, team, visUsers, sessions, timers, getTS, getPe
           var shopData = baShops.map(function(sh) {
             var sTasks = baRangeTasks.filter(function(t) { return t.shop === sh; });
             var done = sTasks.filter(function(t) { return t.status === "Done"; }).length;
-            var active = sTasks.filter(function(t) { return t.status !== "Done"; }).length;
+            var active = sTasks.filter(function(t) { return stOpen(t.status); }).length;
             var overdue = sTasks.filter(function(t) { return isOv(t); }).length;
             var links = [];
             sTasks.filter(function(t) { return t.status === "Done" && t.links && t.links.length > 0; }).forEach(function(t) {
@@ -5148,7 +5169,7 @@ function BirdsEyePage({ tasks, team, timers, getTS, isMob, sessions, anomalies }
   var users = Object.keys(team).filter(function(u) { return team[u].role !== "admin"; });
   var liveNow = tasks.filter(function(t) { return timers[t.id] && timers[t.id].running; });
   var overdueTasks = tasks.filter(function(t) { return isOv(t); }).sort(function(a, b) { return a.deadline < b.deadline ? -1 : 1; });
-  var urgentTasks = tasks.filter(function(t) { return t.priority === "Urgent" && t.status !== "Done"; });
+  var urgentTasks = tasks.filter(function(t) { return t.priority === "Urgent" && stOpen(t.status); });
   var reviewTasks = tasks.filter(function(t) { return t.status === "Review"; });
   var noAssignee = tasks.filter(function(t) { return !t.assignee; });
 
@@ -5215,7 +5236,7 @@ function ProfileView({ pu, team, tasks, timers, getTS, logs, sessions, getPerf, 
     <button style={Object.assign({}, S.cancelBtn, { marginBottom: 20, display: "flex", alignItems: "center", gap: 6 })} onClick={onBack}><Ic d={Icons.back} size={16} color="#64748B" /> Inapoi</button>
     <Card style={{ marginBottom: 20, display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}><div style={{ position: "relative" }}><Av color={m.color} size={56} fs={22} userId={pu}>{m.name[0]}</Av><div style={{ position: "absolute", bottom: 0, right: 0, width: 14, height: 14, borderRadius: "50%", background: on ? "#16A34A" : "#CBD5E1", border: "2.5px solid #fff" }} /></div><div style={{ flex: 1 }}><div style={{ fontSize: 20, fontWeight: 700 }}>{m.name}</div><div style={{ fontSize: 12, color: "#94A3B8" }}>{m.role === "pm" ? "PM" : m.role} | {on ? "Online" : "Offline - " + fr(lss)}</div></div><div style={{ textAlign: "center" }}><div style={{ fontSize: 32, fontWeight: 700, color: perf.score >= 70 ? GR : perf.score >= 40 ? "#D97706" : "#DC2626" }}>{perf.score}%</div><div style={{ fontSize: 10, color: "#94A3B8" }}>Performance</div></div><div style={{ display: "flex", gap: 8 }}>{[{ l: "Done", v: perf.done, c: GR }, { l: "Active", v: perf.active, c: "#2563EB" }, { l: "Review", v: perf.review, c: "#D97706" }, { l: "Overdue", v: perf.overdue, c: "#DC2626" }].map(function(x) { return <div key={x.l} style={{ textAlign: "center", padding: "4px 12px", background: x.c + "12", borderRadius: 8 }}><div style={{ fontSize: 18, fontWeight: 700, color: x.c }}>{x.v}</div><div style={{ fontSize: 9, color: "#94A3B8" }}>{x.l}</div></div>; })}</div></Card>
     {(function() {
-      var ovTasks = ut.filter(function(t) { return t.status !== "Done" && isOv(t); });
+      var ovTasks = ut.filter(function(t) { return stOpen(t.status) && isOv(t); });
       if (ovTasks.length === 0) return null;
       var oldest = null;
       ovTasks.forEach(function(t) { var d = new Date(t.deadline).getTime(); if (!oldest || d < oldest) oldest = d; });
@@ -5260,7 +5281,7 @@ function TRow({ t, user, team, onEdit, onView, onDel, onDup, onChgSt, isMob, sec
   <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
     {can && t.status === "To Do" && <button onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onChgSt(t.id, "In Progress"); }} style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 12px", borderRadius: 6, border: "1.5px solid " + GR, background: GR, color: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}><Ic d={Icons.play} size={10} color="#fff" /> Start</button>}
     {can && t.status === "In Progress" && <button onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onChgSt(t.id, "Done"); }} style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 12px", borderRadius: 6, border: "1.5px solid #2563EB", background: "#2563EB", color: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}><Ic d={Icons.check} size={10} color="#fff" /> Finish</button>}
-    {can && <select style={Object.assign({}, S.fSel, { fontSize: 11, padding: "4px 6px" })} value={t.status} onChange={function(e) { e.stopPropagation(); onChgSt(t.id, e.target.value); }} onClick={function(e) { e.stopPropagation(); }}>{STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>}
+    {can && <select style={Object.assign({}, S.fSel, { fontSize: 11, padding: "4px 6px" })} value={t.status} onChange={function(e) { e.stopPropagation(); onChgSt(t.id, e.target.value); }} onClick={function(e) { e.stopPropagation(); }}>{ALL_STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>}
     {secs > 0 && <span style={{ fontSize: 10, color: running ? "#DC2626" : "#94A3B8", fontVariantNumeric: "tabular-nums", fontWeight: running ? 700 : 400 }}>{ft(secs)}</span>}
     {(me.role === "admin" || me.role === "pm") && <button style={S.iconBtn} onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onDup(t); }}><Ic d={Icons.copy} size={14} color="#94A3B8" /></button>}
     {(me.role === "admin" || me.role === "pm") && <button style={S.iconBtn} onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onEdit(t); }}><Ic d={Icons.edit} size={14} color="#94A3B8" /></button>}
@@ -5284,7 +5305,7 @@ function TRow({ t, user, team, onEdit, onView, onDel, onDup, onChgSt, isMob, sec
       {needsExplode && onExplode && <button style={{ display: "flex", alignItems: "center", gap: 4, padding: "4px 10px", borderRadius: 6, border: "1.5px solid " + GR, background: "#ECFDF5", color: GR, fontSize: 11, fontWeight: 700, cursor: "pointer" }} onClick={function(e) { e.stopPropagation(); if (confirm("Creezi " + t.campaignItems.length + " taskuri individuale din acest campaign?")) onExplode(t); }}>⚡ Split {t.campaignItems.length}</button>}
       {can && t.status === "To Do" && <button onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onChgSt(t.id, "In Progress"); }} style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 12px", borderRadius: 6, border: "1.5px solid " + GR, background: GR, color: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}><Ic d={Icons.play} size={10} color="#fff" /> Start</button>}
     {can && t.status === "In Progress" && <button onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onChgSt(t.id, "Done"); }} style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 12px", borderRadius: 6, border: "1.5px solid #2563EB", background: "#2563EB", color: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}><Ic d={Icons.check} size={10} color="#fff" /> Finish</button>}
-      {can && <select style={Object.assign({}, S.fSel, { fontSize: 11, padding: "4px 6px" })} value={t.status} onChange={function(e) { e.stopPropagation(); onChgSt(t.id, e.target.value); }} onClick={function(e) { e.stopPropagation(); }}>{STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>}
+      {can && <select style={Object.assign({}, S.fSel, { fontSize: 11, padding: "4px 6px" })} value={t.status} onChange={function(e) { e.stopPropagation(); onChgSt(t.id, e.target.value); }} onClick={function(e) { e.stopPropagation(); }}>{ALL_STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select>}
       {secs > 0 && <span style={{ fontSize: 10, color: running ? "#DC2626" : "#94A3B8", fontVariantNumeric: "tabular-nums", fontWeight: running ? 700 : 400 }}>{ft(secs)}</span>}
       {(me.role === "admin" || me.role === "pm") && <button style={S.iconBtn} onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onDup(t); }}><Ic d={Icons.copy} size={14} color="#94A3B8" /></button>}
       {canEditThis && <button style={S.iconBtn} onMouseDown={function(e) { e.stopPropagation(); }} onClick={function(e) { e.stopPropagation(); onEdit(t); }}><Ic d={Icons.edit} size={14} color="#94A3B8" /></button>}
@@ -5302,7 +5323,7 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
   // Pinned overdue: compute from visTasks (ignores date filter), exclude Done
   var pinnedOverdue = useMemo(function() {
     if (currentDateF === "overdue") return []; // already showing overdue filter, no need to pin
-    var allOverdue = (visTasks || []).filter(function(t) { return isOv(t) && t.status !== "Done"; });
+    var allOverdue = (visTasks || []).filter(function(t) { return isOv(t) && stOpen(t.status); });
     // Apply other active filters (status, prio, assign, shop, tag) but NOT date
     return allOverdue.filter(function(t) {
       if (fProps.statusF !== "all" && t.status !== fProps.statusF) return false;
@@ -5338,10 +5359,10 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
   var groupBy = function(arr) {
     var groups = {};
     var sortAdminFirst = function(a) { return a.sort(function(x, y) { var xA = x.createdBy === "admin" ? 0 : 1; var yA = y.createdBy === "admin" ? 0 : 1; return xA - yA; }); };
-    var urgent = arr.filter(function(t) { return t.priority === "Urgent" && t.status !== "Done"; });
-    var rest = arr.filter(function(t) { return !(t.priority === "Urgent" && t.status !== "Done"); });
+    var urgent = arr.filter(function(t) { return t.priority === "Urgent" && stOpen(t.status); });
+    var rest = arr.filter(function(t) { return !(t.priority === "Urgent" && stOpen(t.status)); });
     groups["Urgent"] = sortAdminFirst(urgent);
-    STATUSES.forEach(function(s) { groups[s] = sortAdminFirst(rest.filter(function(t) { return t.status === s; })); });
+    ALL_STATUSES.forEach(function(s) { groups[s] = sortAdminFirst(rest.filter(function(t) { return t.status === s; })); });
     return groups;
   };
 
@@ -5363,7 +5384,7 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
 
   var renderSection = function(groups, title, color, icon, pinnedOvTasks) {
     var hasUrgent = groups["Urgent"] && groups["Urgent"].length > 0;
-    var hasActive = hasUrgent || (groups["In Progress"] && groups["In Progress"].length > 0) || (groups["Review"] && groups["Review"].length > 0) || (groups["To Do"] && groups["To Do"].length > 0) || (groups[ST_WAIT] && groups[ST_WAIT].length > 0);
+    var hasActive = hasUrgent || (groups["In Progress"] && groups["In Progress"].length > 0) || (groups["Review"] && groups["Review"].length > 0) || (groups["To Do"] && groups["To Do"].length > 0) || (groups[ST_WAIT] && groups[ST_WAIT].length > 0) || (groups[ST_CANCEL] && groups[ST_CANCEL].length > 0);
     var totalActive = (groups["Urgent"] || []).length + (groups["In Progress"] || []).length + (groups["Review"] || []).length + (groups["To Do"] || []).length + (groups[ST_WAIT] || []).length;
     return <div>
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14, paddingBottom: 8, borderBottom: "2px solid " + color + "20" }}>
@@ -5378,7 +5399,7 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
         <div style={Object.assign({}, S.groupHdr, { color: "#DC2626" })}><span style={{ display: "flex", alignItems: "center", gap: 8 }}><span style={{ width: 10, height: 10, borderRadius: "50%", background: "#DC2626", animation: "pulse 2s infinite" }} />URGENT</span><span style={S.countBadge}>{groups["Urgent"].length}</span></div>
         {groups["Urgent"].map(function(t) { return <TRow key={t.id} t={t} user={user} team={team} onEdit={onEdit} onView={onView} onDel={onDel} onDup={onDup} onChgSt={onChgSt} isMob={isMob} secs={getTS(t.id)} running={timers[t.id] && timers[t.id].running} togTimer={function() { togTimer(t.id); }} bulkMode={bulkMode} isSelected={selectedTasks && selectedTasks.includes(t.id)} toggleSel={toggleSel} canEdit={canEdit} canDelete={canDelete} onExplode={onExplode} allTasks={tasks} />; })}
       </div>}
-      {["In Progress", "Review", "To Do", ST_WAIT].map(function(status) {
+      {["In Progress", "Review", "To Do", ST_WAIT, ST_CANCEL].map(function(status) {
         var sectionTasks = groups[status];
         if (!sectionTasks || sectionTasks.length === 0) return null;
         return <div key={status} style={{ marginBottom: 20 }}>
@@ -5392,7 +5413,7 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
   };
 
   return <div>
-    <div style={{ display: "grid", gridTemplateColumns: isMob ? "repeat(2,1fr)" : "repeat(5,1fr)", gap: 12, marginBottom: 20 }}>{[{ l: "Total", v: st.total, c: "#475569", i: Icons.tasks }, { l: "Active azi", v: filtered.filter(function(t) { return isTd(t.deadline) && t.status !== "Done"; }).length, c: "#2563EB", i: Icons.work }, { l: "In Progress", v: st.inProg, c: "#D97706", i: Icons.work }, { l: "Intarziate", v: st.overdue, c: "#DC2626", i: Icons.work }, { l: "Finalizate", v: st.done, c: GR, i: Icons.tasks }].map(function(s) { return <Card key={s.l} style={{ display: "flex", alignItems: "center", gap: 12, background: s.c + "08" }}><div style={{ width: 40, height: 40, borderRadius: 10, background: s.c + "18", display: "flex", alignItems: "center", justifyContent: "center" }}><Ic d={s.i} size={20} color={s.c} /></div><div><div style={{ fontSize: 22, fontWeight: 700, color: s.c }}>{s.v}</div><div style={{ fontSize: 11, color: s.c + "99" }}>{s.l}</div></div></Card>; })}</div>
+    <div style={{ display: "grid", gridTemplateColumns: isMob ? "repeat(2,1fr)" : "repeat(5,1fr)", gap: 12, marginBottom: 20 }}>{[{ l: "Total", v: st.total, c: "#475569", i: Icons.tasks }, { l: "Active azi", v: filtered.filter(function(t) { return isTd(t.deadline) && stOpen(t.status); }).length, c: "#2563EB", i: Icons.work }, { l: "In Progress", v: st.inProg, c: "#D97706", i: Icons.work }, { l: "Intarziate", v: st.overdue, c: "#DC2626", i: Icons.work }, { l: "Finalizate", v: st.done, c: GR, i: Icons.tasks }].map(function(s) { return <Card key={s.l} style={{ display: "flex", alignItems: "center", gap: 12, background: s.c + "08" }}><div style={{ width: 40, height: 40, borderRadius: 10, background: s.c + "18", display: "flex", alignItems: "center", justifyContent: "center" }}><Ic d={s.i} size={20} color={s.c} /></div><div><div style={{ fontSize: 22, fontWeight: 700, color: s.c }}>{s.v}</div><div style={{ fontSize: 11, color: s.c + "99" }}>{s.l}</div></div></Card>; })}</div>
     <FiltersBar {...fProps} />
     {showTeamSection ? <div>
       <div style={{ marginBottom: 30 }}>
@@ -6279,7 +6300,7 @@ function buildLeagueSnapshot(monthDate, allTasks, team, targets, monthlyBonus, u
     var ut = allTasks.filter(function(t) { return t.assignee === u && !t._campaignParent && !t._deleted; });
     var doneThis = ut.filter(function(t) { return t.status === "Done" && t.updatedAt && new Date(t.updatedAt) >= monthStart && new Date(t.updatedAt) <= monthEnd; }).length;
     var overdueAtEnd = ut.filter(function(t) {
-      if (t.status === "Done") return false;
+      if (!stOpen(t.status)) return false;
       if (!t.deadline) return false;
       return new Date(t.deadline) <= monthEnd && (new Date(t.deadline) < new Date());
     }).length;
@@ -6312,7 +6333,7 @@ function buildLeagueSnapshot(monthDate, allTasks, team, targets, monthlyBonus, u
     var ownDone = allTasks.filter(function(t) { return t.assignee === u && !t._campaignParent && !t._deleted && t.status === "Done" && t.updatedAt && new Date(t.updatedAt) >= monthStart && new Date(t.updatedAt) <= monthEnd; }).length;
     var teamOv = allTasks.filter(function(t) {
       if (!pmTeam.includes(t.assignee) || t._campaignParent || t._deleted) return false;
-      if (t.status === "Done" || !t.deadline) return false;
+      if (!stOpen(t.status) || !t.deadline) return false;
       return new Date(t.deadline) <= monthEnd;
     }).length;
     var score = created * 5 + teamDone * 8 + ownDone * 10 - teamOv * 15;
@@ -6866,7 +6887,7 @@ function DeptPage({ departments, setDepartments, tasks, team, visUsers, isMob, c
     <div style={{ display: "grid", gridTemplateColumns: isMob ? "1fr" : "repeat(auto-fill,minmax(280px,1fr))", gap: 12 }}>
       {departments.map(function(dept) {
         var deptTasks = tasks.filter(function(t) { return t.department === dept && visUsers.includes(t.assignee); });
-        var active = deptTasks.filter(function(t) { return t.status !== "Done"; }).length;
+        var active = deptTasks.filter(function(t) { return stOpen(t.status); }).length;
         var done = deptTasks.filter(function(t) { return t.status === "Done"; }).length;
         var overdue = deptTasks.filter(function(t) { return isOv(t); }).length;
         var assignees = [...new Set(deptTasks.map(function(t) { return t.assignee; }))].filter(function(u) { return team[u]; });
@@ -6897,7 +6918,7 @@ function ShopsBordPage({ shops, setShops, tasks, team, isMob, canEdit, slas }) {
     <div style={{ display: "grid", gridTemplateColumns: isMob ? "1fr" : "repeat(auto-fill,minmax(280px,1fr))", gap: 12 }}>
       {shops.map(function(shop) {
         var st = tasks.filter(function(t) { return t.shop === shop; });
-        var active = st.filter(function(t) { return t.status !== "Done"; }).length;
+        var active = st.filter(function(t) { return stOpen(t.status); }).length;
         var done = st.filter(function(t) { return t.status === "Done"; }).length;
         var overdue = st.filter(function(t) { return isOv(t); }).length;
         var inProg = st.filter(function(t) { return t.status === "In Progress"; }).length;
@@ -7235,7 +7256,7 @@ function TaskModal({ task, team, assUsers, shops, products, onSave, onClose, tas
     </div></div>
     <div style={S.fRow}><div style={S.fCol}><label style={S.label}>Platforma</label><select style={S.fSelF} value={f.platform} onChange={function(e) { set("platform", e.target.value); }}><option value="">--</option>{(platforms || DEF_PLATFORMS).map(function(p) { return <option key={p} value={p}>{p}</option>; })}</select></div><div style={S.fCol}><label style={S.label}>Tip Task</label><select style={S.fSelF} value={f.taskType} onChange={function(e) { set("taskType", e.target.value); }}><option value="">--</option>{allTypes.map(function(t) { return <option key={t} value={t}>{t}</option>; })}</select><div style={{ display: "flex", gap: 4, marginTop: 4 }}><input style={Object.assign({}, S.input, { flex: 1, fontSize: 11, padding: "4px 8px" })} value={customType} onChange={function(e) { setCustomType(e.target.value); }} placeholder="Tip nou..." /><button style={Object.assign({}, S.primBtn, { fontSize: 10, padding: "4px 8px" })} onClick={function() { if (customType.trim()) { set("taskType", customType.trim()); setCustomType(""); } }}>+</button></div></div></div>
     <div style={S.fRow}><div style={S.fCol}><label style={S.label}>Departament</label><select style={S.fSelF} value={f.department || ""} onChange={function(e) { set("department", e.target.value); }}><option value="">--</option>{(departments || DEF_DEPARTMENTS).map(function(d) { return <option key={d} value={d}>{d}</option>; })}</select></div><div style={S.fCol}><label style={S.label}>Prioritate</label><select style={S.fSelF} value={f.priority} onChange={function(e) { set("priority", e.target.value); }}>{PRIORITIES.map(function(p) { return <option key={p} value={p}>{p}</option>; })}</select></div></div>
-    <div style={S.fRow}><div style={S.fCol}><label style={S.label}>Status</label><select style={S.fSelF} value={f.status} onChange={function(e) { set("status", e.target.value); }}>{STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select></div><div style={S.fCol}><label style={S.label}>Deadline</label><input style={S.fSelF} type="date" value={f.deadline} onChange={function(e) { set("deadline", e.target.value); }} /></div></div>
+    <div style={S.fRow}><div style={S.fCol}><label style={S.label}>Status</label><select style={S.fSelF} value={f.status} onChange={function(e) { set("status", e.target.value); }}>{ALL_STATUSES.map(function(s) { return <option key={s} value={s}>{s}</option>; })}</select></div><div style={S.fCol}><label style={S.label}>Deadline</label><input style={S.fSelF} type="date" value={f.deadline} onChange={function(e) { set("deadline", e.target.value); }} /></div></div>
     {products.length > 0 && <div><label style={S.label}>Produs (lista)</label><select style={S.fSelF} value={f.product || ""} onChange={function(e) { selProd(e.target.value); }}><option value="">--</option>{products.map(function(p) { return <option key={p.id} value={p.id}>{p.name}{p.store ? " (" + p.store + ")" : ""}</option>; })}</select></div>}
     <label style={S.label}>Produs (manual)</label><input style={S.input} value={f.productName || ""} onChange={function(e) { set("productName", e.target.value); }} placeholder="Nume produs" />
     <label style={S.label}>Linkuri</label><div style={{ display: "flex", gap: 6, marginBottom: 8 }}><input style={Object.assign({}, S.input, { flex: 1 })} value={newLink} onChange={function(e) { setNewLink(e.target.value); }} onKeyDown={function(e) { if (e.key === "Enter") addLink(); }} placeholder="https://..." /><button style={S.primBtn} onClick={addLink}><Ic d={Icons.plus} size={14} color="#fff" /></button></div>{(f.links || []).map(function(l, i) { return <div key={i} style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 0", fontSize: 12 }}><Ic d={Icons.link} size={12} color="#2563EB" /><a href={l} target="_blank" rel="noopener noreferrer" style={{ color: "#2563EB", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{l}</a><button style={S.iconBtn} onClick={function() { set("links", (f.links || []).filter(function(_, idx) { return idx !== i; })); }}><Ic d={Icons.x} size={12} color="#EF4444" /></button></div>; })}
@@ -7255,7 +7276,7 @@ function ViewTaskModal({ task, team, user, tasks, setTasks, timers, getTS, togTi
   var toggleSub = function(stId) { setTasks(function(p) { return p.map(function(x) { if (x.id !== t.id) return x; return Object.assign({}, x, { subtasks: (x.subtasks || []).map(function(s) { return s.id === stId ? Object.assign({}, s, { done: !s.done }) : s; }) }); }); }); };
   var hist = (statusHistory || {})[t.id] || [];
   var tis = {};
-  for (var i2 = 0; i2 < hist.length; i2++) { var nx = hist[i2 + 1]; var dur = nx ? hDiff(hist[i2].at, nx.at) : (t.status !== "Done" ? hDiff(hist[i2].at, ts()) : 0); tis[hist[i2].status] = (tis[hist[i2].status] || 0) + Math.round(dur); }
+  for (var i2 = 0; i2 < hist.length; i2++) { var nx = hist[i2 + 1]; var dur = nx ? hDiff(hist[i2].at, nx.at) : (stOpen(t.status) ? hDiff(hist[i2].at, ts()) : 0); tis[hist[i2].status] = (tis[hist[i2].status] || 0) + Math.round(dur); }
   var deps = (t.dependsOn || []).map(function(depId) { return tasks.find(function(x) { return x.id === depId; }); }).filter(Boolean);
   var [showReplace, setShowReplace] = useState(false);
   var [replaceLink, setReplaceLink] = useState("");
@@ -7283,7 +7304,7 @@ function ViewTaskModal({ task, team, user, tasks, setTasks, timers, getTS, togTi
     </div>}
     {t._replacedLink && <div style={{ marginBottom: 12, padding: 10, background: "#F0FDF4", borderRadius: 8, borderLeft: "3px solid " + GR }}><div style={{ fontWeight: 600, fontSize: 12, color: GR, marginBottom: 4 }}>Link actualizat{t._replacedBy && team[t._replacedBy] ? " de " + team[t._replacedBy].name : ""}:</div><a href={t._replacedLink} target="_blank" rel="noopener noreferrer" style={{ fontSize: 13, color: GR, fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}><Ic d={Icons.ext} size={12} color={GR} />{t._replacedLink}</a>{t._replacedNote && <div style={{ fontSize: 11, color: "#64748B", marginTop: 4 }}>{t._replacedNote}</div>}</div>}
     {t.links && t.links.length > 0 && !(t.links.length === 1 && t.productName && !t._replacedLink && ["dana", "carla", "mara_poze"].includes(t.assignee) && t._campaignParentId) && <div style={{ marginBottom: 14 }}><div style={{ fontWeight: 700, fontSize: 11, marginBottom: 8, color: "#475569", textTransform: "uppercase", letterSpacing: 0.5, display: "flex", alignItems: "center", gap: 5 }}><Ic d={Icons.link} size={11} color="#475569" />{t._replacedLink ? "Linkuri (" + t.links.length + ")" : "Linkuri (" + t.links.length + ")"}</div><div style={{ display: "flex", flexDirection: "column", gap: 6 }}>{t.links.map(function(l, i) { var isReplaced = t._originalLinks && t._originalLinks.includes(l) && t._replacedLink && l !== t._replacedLink; var domain = ""; try { domain = new URL(l).hostname.replace("www.", ""); } catch(e) { domain = l.slice(0, 30); } return <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", borderRadius: 8, background: isReplaced ? "#F8FAFC" : "#F0F9FF", border: "1px solid " + (isReplaced ? "#E2E8F0" : "#BFDBFE"), opacity: isReplaced ? 0.5 : 1 }}><Ic d={Icons.link} size={12} color={isReplaced ? "#94A3B8" : "#2563EB"} /><div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 10, color: "#64748B", fontWeight: 600, marginBottom: 1 }}>{domain}{isReplaced ? " (inlocuit)" : ""}</div><div style={{ fontSize: 11, color: isReplaced ? "#94A3B8" : "#1D4ED8", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textDecoration: isReplaced ? "line-through" : "none" }}>{l}</div></div><a href={l} target="_blank" rel="noopener noreferrer" style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 10px", borderRadius: 6, background: isReplaced ? "#F1F5F9" : "#2563EB", color: isReplaced ? "#94A3B8" : "#fff", fontSize: 11, fontWeight: 600, textDecoration: "none", flexShrink: 0 }}><Ic d={Icons.ext} size={11} color={isReplaced ? "#94A3B8" : "#fff"} /> Deschide</a></div>; })}</div></div>}
-    {user === "dana" && t.assignee === user && t.status !== "Done" && <div style={{ marginBottom: 12 }}>{!showReplace && <button style={Object.assign({}, S.primBtn, { background: "#D97706", fontSize: 12 })} onClick={function() { setShowReplace(true); }}>Am schimbat produsul / Link nou</button>}{showReplace && <Card style={{ background: "#FFFBEB", borderLeft: "3px solid #D97706" }}><label style={S.label}>Link produs nou</label><input style={S.input} value={replaceLink} onChange={function(e) { setReplaceLink(e.target.value); }} placeholder="https://..." /><label style={S.label}>Observatie (optional)</label><input style={S.input} value={replaceNote} onChange={function(e) { setReplaceNote(e.target.value); }} placeholder="Ex: Nu am gasit, am schimbat cu..." /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button style={S.primBtn} onClick={doReplace}>Salveaza link nou</button><button style={S.cancelBtn} onClick={function() { setShowReplace(false); }}>Anuleaza</button></div></Card>}</div>}
+    {user === "dana" && t.assignee === user && stOpen(t.status) && <div style={{ marginBottom: 12 }}>{!showReplace && <button style={Object.assign({}, S.primBtn, { background: "#D97706", fontSize: 12 })} onClick={function() { setShowReplace(true); }}>Am schimbat produsul / Link nou</button>}{showReplace && <Card style={{ background: "#FFFBEB", borderLeft: "3px solid #D97706" }}><label style={S.label}>Link produs nou</label><input style={S.input} value={replaceLink} onChange={function(e) { setReplaceLink(e.target.value); }} placeholder="https://..." /><label style={S.label}>Observatie (optional)</label><input style={S.input} value={replaceNote} onChange={function(e) { setReplaceNote(e.target.value); }} placeholder="Ex: Nu am gasit, am schimbat cu..." /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button style={S.primBtn} onClick={doReplace}>Salveaza link nou</button><button style={S.cancelBtn} onClick={function() { setShowReplace(false); }}>Anuleaza</button></div></Card>}</div>}
     {t.campaignItems && t.campaignItems.length > 0 && <div style={{ marginBottom: 12, padding: 10, background: "#F0FDF4", borderRadius: 8, borderLeft: "3px solid " + GR }}><div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8 }}>Campaign ({t.campaignItems.length} produse){t._finalizedCount != null && <span style={{ marginLeft: 8, color: GR }}>- {t._finalizedCount} finalizate</span>}</div>{t.campaignItems.map(function(ci, i) { return <div key={ci.id || i} style={{ fontSize: 12, padding: "5px 4px", display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #ECFDF5" }}><span style={{ color: "#94A3B8", width: 20, flexShrink: 0 }}>{i + 1}.</span><span style={{ flex: 1, fontWeight: 500 }}>{ci.name}</span>{ci.link && <a href={ci.link} target="_blank" rel="noopener noreferrer" style={{ fontSize: 10, color: "#2563EB", display: "flex", alignItems: "center", gap: 3, flexShrink: 0, padding: "2px 8px", background: "#EFF6FF", borderRadius: 4, fontWeight: 600 }}><Ic d={Icons.ext} size={9} color="#2563EB" /> Link</a>}</div>; })}</div>}
     {Object.keys(tis).length > 0 && <div style={{ marginBottom: 12, padding: 10, background: "#F8FAFC", borderRadius: 8 }}><div style={{ fontSize: 11, fontWeight: 600, marginBottom: 6 }}>Timp per status:</div><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{Object.entries(tis).map(function(e) { return <Badge key={e[0]} bg={(SC[e[0]] || "#94A3B8") + "18"} color={SC[e[0]] || "#94A3B8"}>{e[0]}: {e[1]}h</Badge>; })}</div></div>}
     {deps.length > 0 && <div style={{ marginBottom: 12 }}><div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>Depinde de:</div>{deps.map(function(d) { return <div key={d.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, padding: "4px 0" }}><span style={{ width: 8, height: 8, borderRadius: "50%", background: SC[d.status] }} /><span>{d.title}</span><Badge bg={(SC[d.status] || "#94A3B8") + "18"} color={SC[d.status] || "#94A3B8"}>{d.status}</Badge></div>; })}</div>}
@@ -8295,8 +8316,8 @@ function BrandStatsPage({ tasks, team, shops, timers, isMob }) {
   var shopTasks = tasks.filter(function(t) { return t.shop === selectedShop && !t._campaignParent; });
   var filteredShopTasks = shopTasks.filter(filterByDate);
   var doneTasks = filteredShopTasks.filter(function(t) { return t.status === "Done"; });
-  var activeTasks = filteredShopTasks.filter(function(t) { return t.status !== "Done"; });
-  var overdueTasks = filteredShopTasks.filter(function(t) { return t.status !== "Done" && isP(t.deadline); });
+  var activeTasks = filteredShopTasks.filter(function(t) { return stOpen(t.status); });
+  var overdueTasks = filteredShopTasks.filter(function(t) { return stOpen(t.status) && isP(t.deadline); });
 
   // Daily done trend
   var days = parseInt(dateRange) || 30;
@@ -8346,7 +8367,7 @@ function BrandStatsPage({ tasks, team, shops, timers, isMob }) {
     var st = tasks.filter(function(t) { return t.shop === s && !t._campaignParent; });
     var stFiltered = st.filter(filterByDate);
     var sDone = stFiltered.filter(function(t) { return t.status === "Done"; }).length;
-    var sActive = stFiltered.filter(function(t) { return t.status !== "Done"; }).length;
+    var sActive = stFiltered.filter(function(t) { return stOpen(t.status); }).length;
     return { shop: s, total: stFiltered.length, done: sDone, active: sActive };
   }).filter(function(s) { return s.total > 0; }).sort(function(a, b) { return b.total - a.total; });
 
@@ -9503,11 +9524,11 @@ function TeamReportPage({ tasks, team, timers, statusHistory, taskActivity, isMo
     if (team[uid].role === "admin") return;
     if (allowedSet && !allowedSet.has(uid)) return;
     var userTasks = tasks.filter(function(t) { return t.assignee === uid && !t._campaignParent && !t._deleted; });
-    var activeTasks = userTasks.filter(function(t) { return t.status !== "Done"; });
+    var activeTasks = userTasks.filter(function(t) { return stOpen(t.status); });
     var doneInRange = userTasks.filter(function(t) { return t.status === "Done" && t.updatedAt && inRange(t.updatedAt); });
     var createdInRange = userTasks.filter(function(t) { return t.createdAt && inRange(t.createdAt); });
     var overdue = userTasks.filter(function(t) {
-      if (t.status === "Done" || !t.deadline) return false;
+      if (!stOpen(t.status) || !t.deadline) return false;
       return new Date(t.deadline) < new Date();
     });
     var inProgress = userTasks.filter(function(t) { return t.status === "In Progress"; });

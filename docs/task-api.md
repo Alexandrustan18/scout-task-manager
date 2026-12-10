@@ -78,7 +78,7 @@ Se creeaza toate taskurile sau niciunul. Daca un task are o greseala, raspunsul 
 `GET /options` intoarce magazinele si tipurile de task pe care le puteti folosi:
 
 ```json
-{"shops": ["Grandia"], "task_types": ["Landing Page"], "priorities": ["Low", "Normal", "High", "Urgent"], "statuses": ["To Do", "In Progress", "Asteapta Arona", "Review", "Done"]}
+{"shops": ["Grandia"], "task_types": ["Landing Page"], "priorities": ["Low", "Normal", "High", "Urgent"], "statuses": ["To Do", "In Progress", "Asteapta Arona", "Review", "Done", "Anulat"]}
 ```
 
 ## Citire
@@ -110,6 +110,7 @@ Un task, dupa `id` sau dupa `external_id`: `GET /tasks/W-2580`
 
 - `links` contine si fisierele livrate de echipa
 - Statusul `Asteapta Arona` inseamna ca echipa are nevoie de un raspuns de la voi ca sa continue; raspundeti cu un comentariu pe task
+- Statusul `Anulat` inseamna ca taskul nu se mai lucreaza; `cancelled` este `true`
 - `picked_up_at` este momentul in care taskul a fost preluat, `finished_at` momentul in care a ajuns `Done`
 - Imediat dupa creare raspunsul poate fi `202` cu `{"status": "pending"}`; reincercati dupa cateva secunde
 
@@ -117,7 +118,7 @@ Lista taskurilor: `GET /tasks`, de la cea mai veche modificare la cea mai noua
 
 | Parametru | Reguli |
 |---|---|
-| `status` | `To Do`, `In Progress`, `Asteapta Arona`, `Review` sau `Done` |
+| `status` | `To Do`, `In Progress`, `Asteapta Arona`, `Review`, `Done` sau `Anulat` |
 | `updated_since` | data sau data si ora, de exemplu `2026-12-01T00:00:00Z` |
 | `limit` | 1-100; implicit 50 |
 | `cursor` | valoarea `next_cursor` din raspunsul anterior |
@@ -136,14 +137,18 @@ Toate raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`. Mo
 |---|---|---|
 | `PATCH /tasks/W-2580` | `{"deadline": "2027-02-01", "priority": "Urgent"}` (cel putin unul) | schimba termenul si prioritatea |
 | `POST /tasks/W-2580/comments` | `{"text": "..."}`, maxim 2.000 caractere | adauga un comentariu |
-| `POST /tasks/W-2580/cancel` | `{"reason": "..."}`, optional, maxim 500 caractere | marcheaza taskul ca anulat |
+| `POST /tasks/W-2580/cancel` | `{"reason": "..."}`, optional, maxim 500 caractere | muta taskul in statusul `Anulat` |
 | `POST /tasks/W-2580/approve` | `{"comment": "..."}`, optional | marcheaza livrarea ca aprobata |
 
-Anularea si aprobarea se vad la citire in `cancelled` si `approved`.
+- Anularea schimba statusul in `Anulat`, deci primiti si notificarea de status; la citire `cancelled` este `true`
+- Anularea sterge o aprobare data anterior
+- Un task `Done` se anuleaza doar din platforma: `cancel` raspunde `409` cu `{"error": "task_done"}`
+- Un task anulat se aproba doar dupa redeschidere: `approve` raspunde `409` cu `{"error": "task_cancelled"}`
+- Aprobarea se vede la citire in `approved`
 
 ## Notificari (webhook)
 
-La fiecare schimbare de status trimitem un `POST` catre adresa voastra `https://`:
+`POST` cu JSON catre adresa voastra `https://`, la fiecare schimbare de status. Cheia live si cheia de test.
 
 ```json
 {
@@ -177,13 +182,27 @@ La fiecare schimbare de status trimitem un `POST` catre adresa voastra `https://
 }
 ```
 
-- `task` este taskul intreg, in formatul de la `GET /tasks/W-2580`, asa cum arata in momentul trimiterii
+- `event_id`: unic per notificare, acelasi la reincercari
+- `external_id`: codul vostru sau `null`
+- `at`: momentul schimbarii de status
+- `task`: taskul in formatul de la `GET /tasks/W-2580`, la momentul trimiterii
 
-- Antetul `X-HeyAds-Timestamp` este ora trimiterii, in secunde (Unix)
-- Antetul `X-HeyAds-Signature` este `sha256=` urmat de HMAC-SHA256 (hex) calculat cu secretul comun peste textul `<timestamp>.<corp>`, cu corpul exact cum a fost primit
-- Acceptati mesajele cu `X-HeyAds-Timestamp` din ultimele 5 minute
-- Raspundeti cu un cod `2xx` in 5 secunde; altfel reincercam de pana la 7 ori in 24 de ore
-- `event_id` este unic; folositi-l ca sa ignorati o notificare primita de doua ori
+Antete:
+
+- `X-HeyAds-Timestamp`: ora trimiterii, secunde Unix
+- `X-HeyAds-Signature`: `sha256=` + HMAC-SHA256 (hex) cu secretul, peste `<timestamp>.<corp>`, cu corpul exact cum a fost primit
+
+```python
+import hashlib, hmac, time
+
+def este_valid(secret: str, timestamp: str, semnatura: str, corp: bytes) -> bool:
+    asteptat = "sha256=" + hmac.new(secret.encode(), timestamp.encode() + b"." + corp, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(asteptat, semnatura) and abs(time.time() - int(timestamp)) <= 300
+```
+
+- Timestamp acceptat: ultimele 5 minute
+- Raspuns asteptat: `2xx` in 5 secunde
+- Reincercari: 7 in 24 de ore (1 min, 5 min, 15 min, 1 h, 3 h, 6 h, 12 h), cu timestamp si semnatura noi
 
 ## In platforma
 
@@ -205,7 +224,9 @@ Folositi cheia de test, pe aceleasi adrese. Taskurile ajung intr-un cont de prob
 | `400` | JSON invalid | corectati corpul |
 | `401` | cheie gresita | verificati `Authorization` |
 | `404` | taskul nu exista la cheia voastra | verificati `id` sau `external_id` |
-| `409` | taskul a ajuns la 500 de modificari | scrieti-ne pentru acest task |
+| `409` `task_change_limit` | taskul a ajuns la 500 de modificari | scrieti-ne pentru acest task |
+| `409` `task_cancelled` | aprobare pe un task anulat | scrieti-ne sa il redeschidem |
+| `409` `task_done` | anulare pe un task `Done` | scrieti-ne |
 | `413` | corp peste 16 KB (256 KB la batch) | scurtati cererea |
 | `415` | `Content-Type` gresit | folositi `application/json` |
 | `422` | camp gresit | vedeti lista `fields` din raspuns |
