@@ -145,11 +145,41 @@ Anularea si aprobarea se vad la citire in `cancelled` si `approved`.
 La fiecare schimbare de status trimitem un `POST` catre adresa voastra `https://`:
 
 ```json
-{"event": "task.status_changed", "event_id": 12, "id": "extc53409582ce54714bddd", "external_id": "W-2580", "status": "Done", "previous_status": "In Progress", "at": "2026-12-12T15:00:00.000Z"}
+{
+  "event": "task.status_changed",
+  "event_id": 12,
+  "id": "extc53409582ce54714bddd",
+  "external_id": "W-2580",
+  "status": "Done",
+  "previous_status": "In Progress",
+  "at": "2026-12-12T15:00:00.000Z",
+  "task": {
+    "id": "extc53409582ce54714bddd",
+    "external_id": "W-2580",
+    "title": "Arona tasks: [W-2580] Banner nou pentru campania de iarna",
+    "status": "Done",
+    "assignee": "Mara",
+    "deadline": "2027-01-15",
+    "priority": "High",
+    "shop": "Grandia",
+    "task_type": "Landing Page",
+    "links": ["https://example.com/brief.pdf", "https://example.com/livrare.zip"],
+    "comments": [{"author": "Arona", "text": "Va rog varianta rosie", "at": "2026-12-11T09:00:00.000Z"}],
+    "approved": false,
+    "cancelled": false,
+    "deleted": false,
+    "created_at": "2026-12-10T10:00:00.000Z",
+    "updated_at": "2026-12-12T15:00:00.000Z",
+    "picked_up_at": "2026-12-11T08:00:00.000Z",
+    "finished_at": "2026-12-12T15:00:00.000Z"
+  }
+}
 ```
 
+- `task` este taskul intreg, in formatul de la `GET /tasks/W-2580`, asa cum arata in momentul trimiterii
+
 - Antetul `X-HeyAds-Timestamp` este ora trimiterii, in secunde (Unix)
-- Antetul `X-HeyAds-Signature` este `sha256=` urmat de HMAC-SHA256 (hex) calculat cu secretul primit de la noi peste textul `<timestamp>.<corp>`, cu corpul exact cum a fost primit
+- Antetul `X-HeyAds-Signature` este `sha256=` urmat de HMAC-SHA256 (hex) calculat cu secretul comun peste textul `<timestamp>.<corp>`, cu corpul exact cum a fost primit
 - Acceptati mesajele cu `X-HeyAds-Timestamp` din ultimele 5 minute
 - Raspundeti cu un cod `2xx` in 5 secunde; altfel reincercam de pana la 7 ori in 24 de ore
 - `event_id` este unic; folositi-l ca sa ignorati o notificare primita de doua ori

@@ -120,6 +120,8 @@ export async function deliverPendingEvents({ store, send = postJson, resolve = l
       status: e.to_status,
       previous_status: e.from_status,
       at: e.at instanceof Date ? e.at.toISOString() : e.at,
+      // The task as GET /external/v1/tasks/{ref} returns it, at the time of sending.
+      task: e.state || null,
     });
     // The send time of this attempt, so a retry hours later is still fresh for the receiver.
     const sentAt = String(Math.floor(now().getTime() / 1000));
@@ -150,7 +152,7 @@ export function createWebhookStore(pool) {
     // Only sources with an address get calls; events older than two days are left alone.
     async fetchUndelivered(limit) {
       const res = await pool.query(
-        `SELECT e.id, e.task_id, st.external_id, e.from_status, e.to_status, e.at, e.attempts, s.webhook_url, s.webhook_secret
+        `SELECT e.id, e.task_id, st.external_id, st.state, e.from_status, e.to_status, e.at, e.attempts, s.webhook_url, s.webhook_secret
            FROM intake.task_events e
            JOIN intake.sources s ON s.source = e.source
            LEFT JOIN intake.task_state st ON st.task_id = e.task_id

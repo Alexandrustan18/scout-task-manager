@@ -34,8 +34,12 @@ test("a webhook URL must be https, without credentials, and resolve only to publ
   ]) assert.deepEqual(await checkWebhookUrl(url, resolve), { ok: false, reason }, url);
 });
 
+// The reader's copy of the task, as GET /external/v1/tasks/{ref} returns it.
+const STATE = { id: "ext0123456789abcdef0123", external_id: "W-2580", title: "Arona tasks: [W-2580] Banner", status: "In Progress", assignee: "Mara", links: ["https://example.com/livrare.zip"], comments: [] };
+
 function event(overrides = {}) {
   return Object.assign({
+    state: STATE,
     id: 11, task_id: "ext0123456789abcdef0123", external_id: "W-2580", from_status: "To Do", to_status: "In Progress",
     at: "2026-12-11T08:59:00.000Z", attempts: 0, webhook_url: "https://hooks.example.com/heyads", webhook_secret: "s3cret",
   }, overrides);
@@ -61,6 +65,7 @@ test("delivers a status change as a signed JSON POST and marks it delivered", as
   assert.deepEqual(JSON.parse(sent[0].body), {
     event: "task.status_changed", event_id: 11, id: "ext0123456789abcdef0123", external_id: "W-2580",
     status: "In Progress", previous_status: "To Do", at: "2026-12-11T08:59:00.000Z",
+    task: STATE,
   });
   assert.equal(sent[0].headers["Content-Type"], "application/json");
   const sentAt = String(Math.floor(NOW.getTime() / 1000));
@@ -112,4 +117,13 @@ test("a retry is signed with its own send time, not the time of the status chang
   const sent = [];
   await deliverPendingEvents({ store, resolve, now: () => NOW, send: async (req) => { sent.push(req); return { status: 200 }; } });
   assert.equal(sent[0].headers["X-HeyAds-Timestamp"], String(Math.floor(NOW.getTime() / 1000)));
+});
+
+test("the message carries the task as the read route returns it, or null when there is no copy yet", async () => {
+  const store = memoryStore([event({ id: 21 }), event({ id: 22, state: null })]);
+  const sent = [];
+  await deliverPendingEvents({ store, resolve, now: () => NOW, send: async (req) => { sent.push(JSON.parse(req.body)); return { status: 200 }; } });
+  assert.deepEqual(sent[0].task, STATE);
+  assert.equal(sent[1].task, null);
+  assert.equal(Object.keys(sent[0]).pop(), "task", "added after the fields the receiver already knows");
 });
