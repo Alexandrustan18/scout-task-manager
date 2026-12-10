@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { signBody, isPublicAddress, checkWebhookUrl, deliverPendingEvents } from "../src/externalWebhook.js";
+import { signBody, isPublicAddress, checkWebhookUrl, deliverPendingEvents, pinnedLookup } from "../src/externalWebhook.js";
 
 const NOW = new Date("2026-12-11T09:00:00.000Z");
 
-test("signature is the HMAC-SHA256 of the exact body, hex, with a sha256= prefix", () => {
+test("signature is the HMAC-SHA256 of 'timestamp.body', hex, with a sha256= prefix", () => {
   const body = '{"event":"task.status_changed"}';
-  assert.equal(signBody("s3cret", body), "sha256=" + createHmac("sha256", "s3cret").update(body).digest("hex"));
+  assert.equal(signBody("s3cret", "1796979600", body), "sha256=" + createHmac("sha256", "s3cret").update("1796979600." + body).digest("hex"));
+  assert.notEqual(signBody("s3cret", "1796979601", body), signBody("s3cret", "1796979600", body), "another send time gives another signature");
 });
 
 test("only public addresses are allowed as webhook targets", () => {
@@ -20,7 +21,8 @@ test("only public addresses are allowed as webhook targets", () => {
 
 test("a webhook URL must be https, without credentials, and resolve only to public addresses", async () => {
   const resolve = async (host) => ({ "hooks.example.com": ["93.184.216.34"], "inside.example.com": ["93.184.216.34", "10.132.0.2"], "meta.example.com": ["169.254.169.254"] }[host] || []);
-  assert.deepEqual(await checkWebhookUrl("https://hooks.example.com/heyads", resolve), { ok: true });
+  assert.deepEqual(await checkWebhookUrl("https://hooks.example.com/heyads", resolve), { ok: true, address: "93.184.216.34" });
+  assert.deepEqual(await checkWebhookUrl("https://8.8.8.8/x", resolve), { ok: true, address: "8.8.8.8" });
   for (const [url, reason] of [
     ["http://hooks.example.com/x", "not_https"],
     ["https://user:pw@hooks.example.com/x", "has_credentials"],
@@ -55,12 +57,15 @@ test("delivers a status change as a signed JSON POST and marks it delivered", as
   const summary = await deliverPendingEvents({ store, resolve, now: () => NOW, send: async (req) => { sent.push(req); return { status: 204 }; } });
   assert.deepEqual(summary, { delivered: 1, failed: 0 });
   assert.equal(sent[0].url, "https://hooks.example.com/heyads");
+  assert.equal(sent[0].address, "93.184.216.34", "the sender is told which checked address to connect to");
   assert.deepEqual(JSON.parse(sent[0].body), {
     event: "task.status_changed", event_id: 11, id: "ext0123456789abcdef0123", external_id: "W-2580",
     status: "In Progress", previous_status: "To Do", at: "2026-12-11T08:59:00.000Z",
   });
   assert.equal(sent[0].headers["Content-Type"], "application/json");
-  assert.equal(sent[0].headers["X-HeyAds-Signature"], signBody("s3cret", sent[0].body));
+  const sentAt = String(Math.floor(NOW.getTime() / 1000));
+  assert.equal(sent[0].headers["X-HeyAds-Timestamp"], sentAt, "send time in whole seconds");
+  assert.equal(sent[0].headers["X-HeyAds-Signature"], signBody("s3cret", sentAt, sent[0].body));
   assert.deepEqual(store.delivered, [11]);
 });
 
@@ -90,4 +95,21 @@ test("without a secret the event is not sent", async () => {
   await deliverPendingEvents({ store, resolve, now: () => NOW, send: async () => { called++; return { status: 200 }; } });
   assert.equal(called, 0);
   assert.deepEqual(store.retries.map((r) => r.error), ["no_secret"]);
+});
+
+test("the connection goes to the address that was checked, whatever the name resolves to later", async () => {
+  const lookup = pinnedLookup("93.184.216.34");
+  const one = await new Promise((done) => lookup("hooks.example.com", {}, (err, address, family) => done({ err, address, family })));
+  assert.deepEqual(one, { err: null, address: "93.184.216.34", family: 4 });
+  const all = await new Promise((done) => lookup("anything.else", { all: true }, (err, list) => done({ err, list })));
+  assert.deepEqual(all, { err: null, list: [{ address: "93.184.216.34", family: 4 }] });
+  const six = await new Promise((done) => pinnedLookup("2606:4700:4700::1111")("x", (err, address, family) => done({ address, family })));
+  assert.deepEqual(six, { address: "2606:4700:4700::1111", family: 6 });
+});
+
+test("a retry is signed with its own send time, not the time of the status change", async () => {
+  const store = memoryStore([event({ attempts: 3, at: "2026-12-10T08:00:00.000Z" })]);
+  const sent = [];
+  await deliverPendingEvents({ store, resolve, now: () => NOW, send: async (req) => { sent.push(req); return { status: 200 }; } });
+  assert.equal(sent[0].headers["X-HeyAds-Timestamp"], String(Math.floor(NOW.getTime() / 1000)));
 });

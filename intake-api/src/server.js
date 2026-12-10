@@ -147,6 +147,8 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
         return send(res, 429, { error: "quota_exceeded" }, { "Retry-After": String(outcome.retry_after || 60) });
       case "not_found":
         return send(res, 404, { error: "not_found" });
+      case "task_change_limit":
+        return send(res, 409, { error: "task_change_limit", max: outcome.max });
       case "batch_too_large":
         return send(res, 422, { error: "batch_too_large", max: outcome.max });
       case "invalid_option":

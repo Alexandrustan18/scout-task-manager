@@ -1,12 +1,15 @@
 // Tells an external source that the status of one of its tasks changed.
 //
 // The address and the signing secret are set by us in intake.sources, never by
-// the caller. Each call is an HTTPS POST of a small JSON body, signed with
-// HMAC-SHA256 so the receiver can check it came from here. The address must
-// resolve to public addresses only, and redirects are not followed, so this
-// can never be pointed at a service inside our own network.
+// the caller. Each call is an HTTPS POST of a small JSON body. It carries the
+// send time and an HMAC-SHA256 signature over "<send time>.<body>", so the
+// receiver can check it came from here and refuse an old message sent again. The address must
+// resolve to public addresses only, the connection is made to the very address
+// that was checked (a second DNS answer cannot redirect it), and redirects are
+// not followed, so this can never be pointed at a service inside our own network.
 
 import net from "node:net";
+import https from "node:https";
 import dns from "node:dns/promises";
 import { createHmac } from "node:crypto";
 
@@ -32,8 +35,9 @@ export function isPublicAddress(address) {
   return !blocked.check(ip, family === 4 ? "ipv4" : "ipv6");
 }
 
-export function signBody(secret, body) {
-  return "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
+// `timestamp` is the send time in whole seconds since 1970, as text.
+export function signBody(secret, timestamp, body) {
+  return "sha256=" + createHmac("sha256", secret).update(timestamp + "." + body).digest("hex");
 }
 
 async function lookupAll(host) {
@@ -61,12 +65,39 @@ export async function checkWebhookUrl(value, resolve = lookupAll) {
   }
   if (!addresses || addresses.length === 0) return { ok: false, reason: "unresolved" };
   if (!addresses.every(isPublicAddress)) return { ok: false, reason: "private_address" };
-  return { ok: true };
+  return { ok: true, address: addresses[0] };
 }
 
-async function postJson({ url, headers, body }) {
-  const res = await fetch(url, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(5000) });
-  return { status: res.status };
+// A DNS lookup that always answers with one fixed address. Given to the HTTPS
+// client so it connects to the address that was checked, never to whatever the
+// name resolves to a moment later. The certificate is still checked against the name.
+export function pinnedLookup(address) {
+  const family = net.isIP(address);
+  return (hostname, options, callback) => {
+    const done = typeof options === "function" ? options : callback;
+    if (options && typeof options === "object" && options.all) done(null, [{ address, family }]);
+    else done(null, address, family);
+  };
+}
+
+// One HTTPS POST to `address`, 5 seconds in all. https.request never follows redirects.
+export function postJson({ url, headers, body, address, timeoutMs = 5000 }) {
+  return new Promise((resolve, reject) => {
+    if (!isPublicAddress(address)) return reject(new Error("no checked address"));
+    const req = https.request(url, {
+      method: "POST",
+      headers: Object.assign({}, headers, { "Content-Length": Buffer.byteLength(body) }),
+      lookup: pinnedLookup(address),
+      agent: false,
+    }, (res) => {
+      clearTimeout(timer);
+      res.resume();
+      resolve({ status: res.statusCode });
+    });
+    const timer = setTimeout(() => req.destroy(new Error("timeout")), timeoutMs);
+    req.on("error", (err) => { clearTimeout(timer); reject(err); });
+    req.end(body);
+  });
 }
 
 export async function deliverPendingEvents({ store, send = postJson, resolve = lookupAll, now = () => new Date() }) {
@@ -90,11 +121,14 @@ export async function deliverPendingEvents({ store, send = postJson, resolve = l
       previous_status: e.from_status,
       at: e.at instanceof Date ? e.at.toISOString() : e.at,
     });
+    // The send time of this attempt, so a retry hours later is still fresh for the receiver.
+    const sentAt = String(Math.floor(now().getTime() / 1000));
     let status;
     try {
       status = (await send({
         url: e.webhook_url,
-        headers: { "Content-Type": "application/json", "User-Agent": "HeyAds-Task-Webhook/1", "X-HeyAds-Signature": signBody(e.webhook_secret, body) },
+        address: safe.address,
+        headers: { "Content-Type": "application/json", "User-Agent": "HeyAds-Task-Webhook/1", "X-HeyAds-Timestamp": sentAt, "X-HeyAds-Signature": signBody(e.webhook_secret, sentAt, body) },
         body,
       })).status;
     } catch {

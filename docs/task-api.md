@@ -148,7 +148,9 @@ La fiecare schimbare de status trimitem un `POST` catre adresa voastra `https://
 {"event": "task.status_changed", "event_id": 12, "id": "extc53409582ce54714bddd", "external_id": "W-2580", "status": "Done", "previous_status": "In Progress", "at": "2026-12-12T15:00:00.000Z"}
 ```
 
-- Antetul `X-HeyAds-Signature` este `sha256=` urmat de HMAC-SHA256 al corpului, calculat cu secretul primit de la noi
+- Antetul `X-HeyAds-Timestamp` este ora trimiterii, in secunde (Unix)
+- Antetul `X-HeyAds-Signature` este `sha256=` urmat de HMAC-SHA256 (hex) calculat cu secretul primit de la noi peste textul `<timestamp>.<corp>`, cu corpul exact cum a fost primit
+- Acceptati mesajele cu `X-HeyAds-Timestamp` din ultimele 5 minute
 - Raspundeti cu un cod `2xx` in 5 secunde; altfel reincercam de pana la 7 ori in 24 de ore
 - `event_id` este unic; folositi-l ca sa ignorati o notificare primita de doua ori
 
@@ -172,6 +174,7 @@ Folositi cheia de test, pe aceleasi adrese. Taskurile ajung intr-un cont de prob
 | `400` | JSON invalid | corectati corpul |
 | `401` | cheie gresita | verificati `Authorization` |
 | `404` | taskul nu exista la cheia voastra | verificati `id` sau `external_id` |
+| `409` | taskul a ajuns la 500 de modificari | scrieti-ne pentru acest task |
 | `413` | corp peste 16 KB (256 KB la batch) | scurtati cererea |
 | `415` | `Content-Type` gresit | folositi `application/json` |
 | `422` | camp gresit | vedeti lista `fields` din raspuns |
@@ -180,8 +183,8 @@ Folositi cheia de test, pe aceleasi adrese. Taskurile ajung intr-un cont de prob
 
 ## Limite
 
-- 60 taskuri noi pe minut
-- 300 taskuri noi in 24 de ore
-- 60 modificari pe minut
+- 500 taskuri noi in 24 de ore
+- 1.000 modificari in 24 de ore
+- 500 modificari pe un task
 - 60 cereri pe minut pe adresa IP
 - 50 taskuri intr-o cerere batch

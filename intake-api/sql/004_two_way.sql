@@ -15,6 +15,8 @@ alter table intake.sources add column if not exists allowed_task_types jsonb   n
 alter table intake.sources add column if not exists expose_comments    boolean not null default false;
 alter table intake.sources add column if not exists webhook_url        text;
 alter table intake.sources add column if not exists webhook_secret     text;
+-- Changes (deadline, priority, comment, cancel, approve) a source may ask for in 24 hours.
+alter table intake.sources add column if not exists daily_change_limit integer not null default 1000;
 
 create table if not exists intake.task_state (
   task_id      text primary key,
@@ -57,6 +59,7 @@ create table if not exists intake.change_requests (
 );
 create index if not exists change_requests_pending on intake.change_requests (seq) where status = 'pending';
 create index if not exists change_requests_source_created on intake.change_requests (source, created_at);
+create index if not exists change_requests_task on intake.change_requests (task_id);
 
 revoke all on all tables in schema intake from public;
 revoke all on all sequences in schema intake from public;
@@ -409,6 +412,16 @@ begin
   if (select count(*) from intake.change_requests c
        where c.source = v_src.source and c.created_at > now() - interval '1 minute') >= v_src.per_minute_limit then
     return jsonb_build_object('result', 'quota_exceeded', 'source', v_src.source, 'retry_after', 60);
+  end if;
+  if (select count(*) from intake.change_requests c
+       where c.source = v_src.source and c.created_at > now() - interval '24 hours') >= v_src.daily_change_limit then
+    return jsonb_build_object('result', 'quota_exceeded', 'source', v_src.source, 'retry_after', 3600);
+  end if;
+  -- Every change can add a comment to the task, so one task takes a bounded
+  -- number of them over its whole life; refused ones do not count.
+  if (select count(*) from intake.change_requests c
+       where c.task_id = v_task_id and c.status in ('pending', 'done')) >= 500 then
+    return jsonb_build_object('result', 'task_change_limit', 'source', v_src.source, 'max', 500);
   end if;
 
   insert into intake.change_requests (source, task_id, change, remote_ip)

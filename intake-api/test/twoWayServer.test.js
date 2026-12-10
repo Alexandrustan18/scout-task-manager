@@ -201,3 +201,10 @@ test("reads and changes are logged without the key or any task text", async (t) 
   assert.equal(text.includes("Banner"), false);
   assert.deepEqual(s.logs.map((l) => l.status), [200, 202]);
 });
+
+test("change: a task that already has too many changes answers 409 task_change_limit", async (t) => {
+  const s = await start(t, { submitChange: () => ({ result: "task_change_limit", source: "arona", max: 500 }) });
+  const r = await s.call("POST", "/tasks/W-2580/comments", { text: "inca unul" });
+  assert.equal(r.status, 409);
+  assert.deepEqual(await r.json(), { error: "task_change_limit", max: 500 });
+});
