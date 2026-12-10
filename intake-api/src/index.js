@@ -9,7 +9,7 @@ function databaseUrl() {
 }
 
 const db = createDb({ connectionString: databaseUrl() });
-const app = createApp({ submit: db.submit });
+const app = createApp(db);
 const port = parseInt(process.env.PORT || "3040", 10);
 
 app.listen(port, process.env.HOST || "0.0.0.0", () => {

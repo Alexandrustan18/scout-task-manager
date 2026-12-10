@@ -1,8 +1,16 @@
 import pg from "pg";
 
-// The only database statement this service ever runs. Its login role can do
-// nothing else: no table access, just EXECUTE on this one function.
-const SUBMIT_SQL = "select intake.submit_task($1, $2::jsonb, $3, $4) as outcome";
+// The only database statements this service ever runs. Its login role can do
+// nothing else: no table access, just EXECUTE on these functions, and each of
+// them works only on the tasks of the source whose key is presented.
+const SQL = {
+  submit: "select intake.submit_task($1, $2::jsonb, $3, $4) as outcome",
+  submitBatch: "select intake.submit_tasks($1, $2::jsonb, $3) as outcome",
+  getTask: "select intake.get_task($1, $2) as outcome",
+  listTasks: "select intake.list_tasks($1, $2, $3::timestamptz, $4, $5) as outcome",
+  listOptions: "select intake.list_options($1) as outcome",
+  submitChange: "select intake.submit_change($1, $2, $3::jsonb, $4) as outcome",
+};
 
 export function createDb({ connectionString }) {
   const pool = new pg.Pool({
@@ -15,12 +23,20 @@ export function createDb({ connectionString }) {
   pool.on("error", (err) => {
     console.error(JSON.stringify({ t: new Date().toISOString(), event: "db_pool_error", code: String((err && err.code) || "error") }));
   });
+  const run = async (name, params) => (await pool.query(SQL[name], params)).rows[0].outcome;
   return {
-    async submit({ keySha256, payload, remoteIp }) {
-      // Third argument is the function's optional caller reference; the API does not offer it.
-      const res = await pool.query(SUBMIT_SQL, [keySha256, JSON.stringify(payload), null, remoteIp]);
-      return res.rows[0].outcome;
-    },
+    // externalId is the caller's own reference; a resend with it returns the first task.
+    submit: ({ keySha256, payload, externalId, remoteIp }) =>
+      run("submit", [keySha256, JSON.stringify(payload), externalId || null, remoteIp]),
+    // All-or-nothing: the function queues every new task of the batch or none.
+    submitBatch: ({ keySha256, payloads, remoteIp }) =>
+      run("submitBatch", [keySha256, JSON.stringify(payloads), remoteIp]),
+    getTask: ({ keySha256, ref }) => run("getTask", [keySha256, ref]),
+    listTasks: ({ keySha256, status, updatedSince, cursor, limit }) =>
+      run("listTasks", [keySha256, status, updatedSince, cursor, limit]),
+    listOptions: ({ keySha256 }) => run("listOptions", [keySha256]),
+    submitChange: ({ keySha256, ref, change, remoteIp }) =>
+      run("submitChange", [keySha256, ref, JSON.stringify(change), remoteIp]),
     close() {
       return pool.end();
     },

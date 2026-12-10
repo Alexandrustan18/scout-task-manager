@@ -5,6 +5,9 @@
 // task, its title prefix and its tag come from intake.sources, never from the caller.
 
 import { upsertWithVersion } from "./db.js";
+import { createMirror, createMirrorStore } from "./externalMirror.js";
+import { processPendingChanges, createChangeStore } from "./externalChanges.js";
+import { deliverPendingEvents, createWebhookStore } from "./externalWebhook.js";
 
 const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 const TASK_ID = /^ext[0-9a-f]{20}$/;
@@ -17,6 +20,13 @@ const MAX_DESCRIPTION = 5000;
 const MAX_LINKS = 10;
 const MAX_LINK_LENGTH = 2000;
 const MAX_ATTEMPTS = 5;
+const MAX_OPTION = 100;
+const REF = /^[A-Za-z0-9._:-]{1,64}$/;
+
+// A shop or task type: the database already checked it against the source's own list.
+function option(value) {
+  return typeof value === "string" && value.length <= MAX_OPTION && !ANY_CONTROL.test(value) ? value.trim() : "";
+}
 
 function isHttpUrl(value) {
   if (typeof value !== "string" || value.length > MAX_LINK_LENGTH) return false;
@@ -61,20 +71,22 @@ export function buildExternalTask({ request, now }) {
   const links = Array.isArray(p.links) ? p.links.filter(isHttpUrl).slice(0, MAX_LINKS) : [];
   const nowIso = now.toISOString();
   const source = String(request.source);
+  // The caller's own reference (for example W-2580), shown to the team in the title.
+  const ref = typeof request.client_ref === "string" && REF.test(request.client_ref) ? request.client_ref : null;
 
   return {
     ok: true,
     task: {
       id: request.task_id,
-      title: String(request.title_prefix || "") + title,
+      title: String(request.title_prefix || "") + (ref ? "[" + ref + "] " : "") + title,
       description,
       assignee: request.assignee,
       status: "To Do",
       priority: PRIORITIES.includes(p.priority) ? p.priority : "Normal",
       platform: "",
-      taskType: "",
+      taskType: option(p.task_type),
       department: "",
-      shop: "",
+      shop: option(p.shop),
       product: "",
       productName: "",
       deadline: isCalendarDate(p.deadline) ? p.deadline : todayInRomania(now),
@@ -90,7 +102,7 @@ export function buildExternalTask({ request, now }) {
       createdBy: "ext:" + source,
       createdAt: nowIso,
       updatedAt: nowIso,
-      _external: { source },
+      _external: ref ? { source, ref } : { source },
     },
   };
 }
@@ -165,7 +177,7 @@ export function createPgStore(pool) {
   return {
     async fetchPending(limit) {
       const res = await pool.query(
-        `SELECT r.seq, r.task_id, r.source, r.payload, s.assignee, s.title_prefix, s.tag
+        `SELECT r.seq, r.task_id, r.source, r.client_ref, r.payload, s.assignee, s.title_prefix, s.tag
            FROM intake.task_requests r
            JOIN intake.sources s ON s.source = r.source
           WHERE r.status = 'pending'
@@ -201,10 +213,30 @@ export function createPgStore(pool) {
   };
 }
 
-export function startExternalIntake({ pool, broadcast, intervalMs = 3000 }) {
+// One loop for everything external: new tasks, changes asked by a source, and
+// webhook calls. Returns `announce`, which the API must use instead of
+// `broadcast` so that every task change is also copied for the external reader.
+export function startExternalIntake({ pool, broadcast, intervalMs = 3000, reconcileEveryMs = 5 * 60_000 }) {
+  const mirror = createMirror({ store: createMirrorStore(pool) });
+  const announce = (payload) => {
+    broadcast(payload);
+    mirror.notify(payload);
+  };
   const store = createPgStore(pool);
-  const ticker = createTicker({ run: () => processPendingRequests({ store, broadcast }) });
+  const changeStore = createChangeStore(pool);
+  const webhookStore = createWebhookStore(pool);
+  const ticker = createTicker({
+    run: async () => {
+      await processPendingRequests({ store, broadcast: announce });
+      await processPendingChanges({ store: changeStore, broadcast: announce });
+      await mirror.idle();
+      await deliverPendingEvents({ store: webhookStore });
+    },
+  });
   const timer = setInterval(() => { ticker.tick(); }, intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  mirror.reconcile();
+  const reconcileTimer = setInterval(() => { mirror.reconcile(); }, reconcileEveryMs);
+  reconcileTimer.unref();
+  return { announce, stop: () => { clearInterval(timer); clearInterval(reconcileTimer); } };
 }

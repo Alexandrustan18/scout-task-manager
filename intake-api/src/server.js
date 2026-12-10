@@ -1,15 +1,22 @@
 import http from "node:http";
 import net from "node:net";
 import { createHash } from "node:crypto";
-import { validateTaskInput } from "./validate.js";
+import {
+  validateTaskInput, validateBatchInput, validateChangeInput, validateListQuery, isRef, PRIORITIES, STATUSES,
+} from "./validate.js";
 import { createRateLimiter } from "./rateLimit.js";
 
 const TASKS_PATH = "/external/v1/tasks";
+const BATCH_PATH = "/external/v1/tasks/batch";
+const OPTIONS_PATH = "/external/v1/options";
 const HEALTH_PATH = "/external/v1/health";
+// POST /tasks/{ref}/{action}: the action decides the kind of change, never the body.
+const ACTIONS = { comments: "comment", cancel: "cancel", approve: "approve" };
 const BEARER_KEY = /^Bearer (hat_[A-Za-z0-9]{32,64})$/;
 
 const DEFAULTS = {
   maxBodyBytes: 16 * 1024,
+  maxBatchBodyBytes: 256 * 1024, // whole batch; each task is still capped in the database
   ipLimit: 60, // requests per address per window
   ipWindowMs: 60_000,
   authFailLimit: 10, // failed keys per address per window
@@ -62,62 +69,93 @@ function readBody(req, maxBytes) {
 }
 
 /**
- * The public HTTP surface. It only filters and forwards: `submit` is the single
- * database call, and the key is checked there, not here.
+ * The public HTTP surface. It only filters and forwards: every route ends in
+ * one database function call, and the key is checked there, not here. A caller
+ * can reach only the tasks created with its own key.
  */
-export function createApp({ submit, config = {}, log = defaultLog, now = Date.now }) {
+export function createApp({ submit, submitBatch, getTask, listTasks, listOptions, submitChange, config = {}, log = defaultLog, now = Date.now }) {
   const cfg = Object.assign({}, DEFAULTS, config);
   const ipLimiter = createRateLimiter({ limit: cfg.ipLimit, windowMs: cfg.ipWindowMs, now });
   const authFailLimiter = createRateLimiter({ limit: cfg.authFailLimit, windowMs: cfg.authFailWindowMs, now });
 
-  async function handleCreate(req, res, ip, meta) {
+  // Key format only; whether the key exists is decided by the database call.
+  // Returns null when it has already answered.
+  function authorize(req, res, ip) {
     const blocked = authFailLimiter.peek(ip);
     if (!blocked.allowed) {
-      return send(res, 429, { error: "too_many_requests" }, { "Retry-After": String(blocked.retryAfterSec) });
+      send(res, 429, { error: "too_many_requests" }, { "Retry-After": String(blocked.retryAfterSec) });
+      return null;
     }
     const unauthorized = () => {
       authFailLimiter.hit(ip);
-      return send(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
+      send(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
+      return null;
     };
-
     const match = BEARER_KEY.exec(req.headers.authorization || "");
     if (!match) return unauthorized();
-    const keySha256 = createHash("sha256").update(match[1]).digest("hex");
+    return { keySha256: createHash("sha256").update(match[1]).digest("hex"), unauthorized };
+  }
+
+  // Returns { body } or null when it has already answered. With allowEmpty a
+  // request without any body counts as {}.
+  async function readJson(req, res, maxBytes, { allowEmpty = false } = {}) {
+    const declaredEmpty = req.headers["content-length"] === "0" ||
+      (req.headers["content-length"] === undefined && req.headers["transfer-encoding"] === undefined);
+    if (allowEmpty && declaredEmpty) return { body: {} };
 
     const contentType = String(req.headers["content-type"] || "").toLowerCase();
-    if (!contentType.startsWith("application/json")) return send(res, 415, { error: "unsupported_media_type" });
-
-    const text = await readBody(req, cfg.maxBodyBytes);
-    if (text === null) return send(res, 413, { error: "payload_too_large" }, { Connection: "close" });
-
-    let body;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      return send(res, 400, { error: "invalid_json" });
+    if (!contentType.startsWith("application/json")) {
+      send(res, 415, { error: "unsupported_media_type" });
+      return null;
     }
+    const text = await readBody(req, maxBytes);
+    if (text === null) {
+      send(res, 413, { error: "payload_too_large" }, { Connection: "close" });
+      return null;
+    }
+    try {
+      return { body: JSON.parse(text) };
+    } catch {
+      send(res, 400, { error: "invalid_json" });
+      return null;
+    }
+  }
 
-    const checked = validateTaskInput(body);
-    if (!checked.ok) return send(res, 422, { error: "validation_failed", fields: checked.errors });
-
+  // Runs the single database call and maps its outcome to an HTTP answer.
+  // `answers` holds the outcomes that are specific to the route.
+  async function forward(res, meta, auth, call, answers) {
     let outcome;
     try {
-      outcome = await submit({ keySha256, payload: checked.value, remoteIp: ip });
+      outcome = await call();
     } catch (err) {
       meta.result = "submit_error";
       meta.error = String((err && err.code) || (err && err.name) || "error");
       return send(res, 503, { error: "unavailable" });
     }
 
-    meta.result = outcome && outcome.result;
+    const result = outcome && outcome.result;
+    meta.result = result;
     if (outcome && outcome.source) meta.source = outcome.source;
-    switch (outcome && outcome.result) {
-      case "accepted":
-        return send(res, 201, { id: outcome.task_id, status: "accepted" });
+    if (answers[result]) {
+      const [status, body] = answers[result](outcome);
+      return send(res, status, body);
+    }
+    switch (result) {
       case "invalid_key":
-        return unauthorized();
+        return auth.unauthorized();
       case "quota_exceeded":
         return send(res, 429, { error: "quota_exceeded" }, { "Retry-After": String(outcome.retry_after || 60) });
+      case "not_found":
+        return send(res, 404, { error: "not_found" });
+      case "batch_too_large":
+        return send(res, 422, { error: "batch_too_large", max: outcome.max });
+      case "invalid_option":
+        return send(res, 422, {
+          error: "validation_failed",
+          fields: [{ field: String(outcome.field || ""), message: "not in your list; see /external/v1/options" }],
+        });
+      case "invalid_cursor":
+        return send(res, 422, { error: "validation_failed", fields: [{ field: "cursor", message: "use next_cursor from the previous answer" }] });
       case "invalid_payload":
         return send(res, 422, { error: "validation_failed", fields: [] });
       default:
@@ -125,13 +163,97 @@ export function createApp({ submit, config = {}, log = defaultLog, now = Date.no
     }
   }
 
+  const invalid = (res, errors) => send(res, 422, { error: "validation_failed", fields: errors });
+
+  async function handleCreate(req, res, ip, meta) {
+    const auth = authorize(req, res, ip);
+    const json = auth && await readJson(req, res, cfg.maxBodyBytes);
+    if (!json) return;
+    const checked = validateTaskInput(json.body);
+    if (!checked.ok) return invalid(res, checked.errors);
+    return forward(
+      res, meta, auth,
+      () => submit({ keySha256: auth.keySha256, payload: checked.value, externalId: checked.externalId, remoteIp: ip }),
+      {
+        accepted: (o) => [201, { id: o.task_id, status: "accepted" }],
+        // The reference was sent before: the first task stands, nothing new is created.
+        duplicate: (o) => [200, { id: o.task_id, status: "duplicate" }],
+      }
+    );
+  }
+
+  // All-or-nothing: either every task of the batch is queued or none is.
+  async function handleBatch(req, res, ip, meta) {
+    const auth = authorize(req, res, ip);
+    const json = auth && await readJson(req, res, cfg.maxBatchBodyBytes);
+    if (!json) return;
+    const checked = validateBatchInput(json.body);
+    if (!checked.ok) return invalid(res, checked.errors);
+    meta.count = checked.value.length;
+    return forward(
+      res, meta, auth,
+      () => submitBatch({ keySha256: auth.keySha256, payloads: checked.value, remoteIp: ip }),
+      { accepted: (o) => [201, { ids: o.task_ids, duplicates: o.duplicates || 0, status: "accepted" }] }
+    );
+  }
+
+  async function handleList(req, res, ip, meta, query) {
+    const auth = authorize(req, res, ip);
+    if (!auth) return;
+    const checked = validateListQuery(new URLSearchParams(query));
+    if (!checked.ok) return invalid(res, checked.errors);
+    return forward(
+      res, meta, auth,
+      () => listTasks(Object.assign({ keySha256: auth.keySha256 }, checked.value)),
+      { ok: (o) => { meta.count = o.tasks.length; return [200, { tasks: o.tasks, next_cursor: o.next_cursor || null }]; } }
+    );
+  }
+
+  async function handleGet(req, res, ip, meta, ref) {
+    const auth = authorize(req, res, ip);
+    if (!auth) return;
+    return forward(
+      res, meta, auth,
+      () => getTask({ keySha256: auth.keySha256, ref }),
+      {
+        ok: (o) => [200, o.task],
+        // Accepted a moment ago; the task itself appears within seconds.
+        pending: () => [202, { status: "pending" }],
+      }
+    );
+  }
+
+  async function handleOptions(req, res, ip, meta) {
+    const auth = authorize(req, res, ip);
+    if (!auth) return;
+    return forward(
+      res, meta, auth,
+      () => listOptions({ keySha256: auth.keySha256 }),
+      { ok: (o) => [200, { shops: o.shops || [], task_types: o.task_types || [], priorities: PRIORITIES, statuses: STATUSES }] }
+    );
+  }
+
+  async function handleChange(req, res, ip, meta, ref, kind) {
+    const auth = authorize(req, res, ip);
+    const json = auth && await readJson(req, res, cfg.maxBodyBytes, { allowEmpty: true });
+    if (!json) return;
+    const checked = validateChangeInput(kind, json.body);
+    if (!checked.ok) return invalid(res, checked.errors);
+    meta.kind = kind;
+    return forward(
+      res, meta, auth,
+      () => submitChange({ keySha256: auth.keySha256, ref, change: checked.value, remoteIp: ip }),
+      { accepted: (o) => [202, { id: o.task_id, change_id: o.change_id, status: "accepted" }] }
+    );
+  }
+
   async function handle(req, res, meta) {
-    const path = String(req.url || "").split("?")[0];
+    const [rawPath, query = ""] = String(req.url || "").split("?");
     const ip = clientIp(req);
     meta.ip = ip;
-    meta.path = path.slice(0, 100);
+    meta.path = rawPath.slice(0, 100);
 
-    if (path === HEALTH_PATH) {
+    if (rawPath === HEALTH_PATH) {
       if (req.method !== "GET") return send(res, 405, { error: "method_not_allowed" }, { Allow: "GET" });
       meta.skipLog = true;
       return send(res, 200, { ok: true });
@@ -141,10 +263,36 @@ export function createApp({ submit, config = {}, log = defaultLog, now = Date.no
     if (!limited.allowed) {
       return send(res, 429, { error: "too_many_requests" }, { "Retry-After": String(limited.retryAfterSec) });
     }
+    const notAllowed = (allow) => send(res, 405, { error: "method_not_allowed" }, { Allow: allow });
 
-    if (path !== TASKS_PATH) return send(res, 404, { error: "not_found" });
-    if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" }, { Allow: "POST" });
-    return handleCreate(req, res, ip, meta);
+    if (rawPath === TASKS_PATH) {
+      if (req.method === "POST") return handleCreate(req, res, ip, meta);
+      if (req.method === "GET") return handleList(req, res, ip, meta, query);
+      return notAllowed("GET, POST");
+    }
+    if (rawPath === BATCH_PATH) {
+      if (req.method === "POST") return handleBatch(req, res, ip, meta);
+      return notAllowed("POST");
+    }
+    if (rawPath === OPTIONS_PATH) {
+      if (req.method === "GET") return handleOptions(req, res, ip, meta);
+      return notAllowed("GET");
+    }
+
+    // /tasks/{ref} and /tasks/{ref}/{action}. The reference is matched as sent:
+    // anything that needs URL decoding is not a valid reference.
+    if (!rawPath.startsWith(TASKS_PATH + "/")) return send(res, 404, { error: "not_found" });
+    const parts = rawPath.slice(TASKS_PATH.length + 1).split("/");
+    if (parts.length > 2 || !isRef(parts[0])) return send(res, 404, { error: "not_found" });
+    if (parts.length === 1) {
+      if (req.method === "GET") return handleGet(req, res, ip, meta, parts[0]);
+      if (req.method === "PATCH") return handleChange(req, res, ip, meta, parts[0], "update");
+      return notAllowed("GET, PATCH");
+    }
+    const kind = Object.hasOwn(ACTIONS, parts[1]) ? ACTIONS[parts[1]] : null;
+    if (!kind) return send(res, 404, { error: "not_found" });
+    if (req.method === "POST") return handleChange(req, res, ip, meta, parts[0], kind);
+    return notAllowed("POST");
   }
 
   const server = http.createServer({ maxHeaderSize: 8192 }, (req, res) => {
@@ -166,6 +314,8 @@ export function createApp({ submit, config = {}, log = defaultLog, now = Date.no
           status: res.statusCode,
           result: meta.result,
           source: meta.source,
+          count: meta.count,
+          kind: meta.kind,
           error: meta.error,
           ms: now() - started,
         });

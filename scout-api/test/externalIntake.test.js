@@ -212,3 +212,25 @@ test("ticker survives errors and reports the same error at most once a minute", 
   await ticker.tick();
   assert.equal(logged.length, 2);
 });
+
+test("the caller's reference is shown in the title and kept on the task", () => {
+  const r = buildExternalTask({ request: request({ client_ref: "W-2580" }), now: NOW });
+  assert.equal(r.ok, true);
+  assert.equal(r.task.title, "Arona tasks: [W-2580] Banner nou");
+  assert.deepEqual(r.task._external, { source: "arona", ref: "W-2580" });
+  const plain = buildExternalTask({ request: request(), now: NOW });
+  assert.equal(plain.task.title, "Arona tasks: Banner nou");
+  assert.deepEqual(plain.task._external, { source: "arona" });
+  const odd = buildExternalTask({ request: request({ client_ref: "are spatii si <script>" }), now: NOW });
+  assert.equal(odd.task.title, "Arona tasks: Banner nou", "a malformed reference is not used");
+});
+
+test("shop and task type are copied onto the task when they are plain short text", () => {
+  const payload = Object.assign({}, request().payload, { shop: "Grandia", task_type: "Landing Page" });
+  const r = buildExternalTask({ request: request({ payload }), now: NOW });
+  assert.equal(r.task.shop, "Grandia");
+  assert.equal(r.task.taskType, "Landing Page");
+  const bad = buildExternalTask({ request: request({ payload: Object.assign({}, request().payload, { shop: { $ne: 1 }, task_type: "x".repeat(101) }) }), now: NOW });
+  assert.equal(bad.task.shop, "");
+  assert.equal(bad.task.taskType, "");
+});

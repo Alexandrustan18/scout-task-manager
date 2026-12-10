@@ -26,12 +26,21 @@ await app.register(cors, {
   allowedHeaders: ["Authorization", "Content-Type", "X-Scout-Tab-Id", "Last-Event-ID"],
 });
 
+// External task API (separate intake-api service). Off unless enabled: needs the
+// `intake` schema (intake-api/sql). When on, routes announce changes through
+// `announce`, which also keeps the external reader's copy of its tasks current.
+let announce = broadcast;
+if (process.env.EXTERNAL_INTAKE === "1") {
+  announce = startExternalIntake({ pool, broadcast }).announce;
+  console.log("[scout-api] external intake on");
+}
+
 registerAuthRoutes(app);
 registerBootstrapRoutes(app);
-registerBlobRoutes(app, broadcast);
-registerTaskRoutes(app, broadcast);
+registerBlobRoutes(app, announce);
+registerTaskRoutes(app, announce);
 registerEventsRoutes(app);
-registerAdminRoutes(app, broadcast);
+registerAdminRoutes(app, announce);
 
 app.get("/api/healthz", async () => {
   const t0 = Date.now();
@@ -63,11 +72,6 @@ app.listen({ port, host: "0.0.0.0" }).then(() => {
   console.log(`[scout-api] listening on ${port}`);
   scheduleSweep();
   scheduleDailyTargetCheck({ broadcast });
-  // Off unless enabled: needs the `intake` schema (intake-api/sql/001_intake.sql).
-  if (process.env.EXTERNAL_INTAKE === "1") {
-    startExternalIntake({ pool, broadcast });
-    console.log("[scout-api] external intake consumer on");
-  }
 }).catch((err) => {
   console.error("[scout-api] boot failure", err);
   process.exit(1);

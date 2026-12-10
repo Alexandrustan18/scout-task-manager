@@ -9,13 +9,18 @@ const PATH = "/external/v1/tasks";
 
 // Starts the real HTTP server on a free port with an injected `submit`
 // (the only thing replaced is the database call).
-async function start(t, { submit, config } = {}) {
+async function start(t, { submit, submitBatch, config } = {}) {
   const calls = [];
+  const batchCalls = [];
   const logs = [];
   const app = createApp({
     submit: async (args) => {
       calls.push(args);
       return submit ? submit(args) : { result: "accepted", task_id: "ext0123456789abcdef0123", source: "arona" };
+    },
+    submitBatch: async (args) => {
+      batchCalls.push(args);
+      return submitBatch ? submitBatch(args) : { result: "accepted", task_ids: args.payloads.map((_, i) => "ext" + i), source: "arona" };
     },
     config,
     log: (entry) => logs.push(entry),
@@ -34,7 +39,7 @@ async function start(t, { submit, config } = {}) {
       ),
       body: typeof body === "string" ? body : JSON.stringify(body),
     });
-  return { base, post, calls, logs };
+  return { base, post, calls, batchCalls, logs };
 }
 
 test("creates a task request and answers 201 with only the id and status", async (t) => {
@@ -46,6 +51,7 @@ test("creates a task request and answers 201 with only the id and status", async
   assert.deepEqual(s.calls[0], {
     keySha256: KEY_SHA,
     payload: { title: "Banner nou", description: "", links: ["https://example.com/brief"], deadline: null, priority: "Normal" },
+    externalId: null,
     remoteIp: "203.0.113.7",
   });
 });
@@ -143,10 +149,10 @@ test("answers 404 for any other path and 405 for other methods on the task path"
   const s = await start(t);
   assert.equal((await s.post({ title: "x" }, { path: "/external/v1/other" })).status, 404);
   assert.equal((await s.post({ title: "x" }, { path: "/api/bootstrap" })).status, 404);
-  for (const method of ["GET", "PUT", "DELETE", "OPTIONS"]) {
+  for (const method of ["PUT", "DELETE", "OPTIONS"]) {
     const res = await fetch(s.base + PATH, { method, headers: { Authorization: "Bearer " + KEY } });
     assert.equal(res.status, 405, method);
-    assert.equal(res.headers.get("allow"), "POST");
+    assert.equal(res.headers.get("allow"), "GET, POST");
   }
   assert.equal(s.calls.length, 0);
 });
@@ -178,4 +184,87 @@ test("logs one line per request without the key or the task content", async (t) 
   assert.equal(s.logs[0].source, "arona");
   assert.equal(line.includes(KEY), false);
   assert.equal(line.includes("secret"), false);
+});
+
+// ---- batch: several tasks in one request
+
+const BATCH_PATH = "/external/v1/tasks/batch";
+
+test("batch: creates all tasks with one database call and answers 201 with their ids in order", async (t) => {
+  const s = await start(t, { submitBatch: () => ({ result: "accepted", task_ids: ["ext1", "ext2"], source: "arona" }) });
+  const res = await s.post({ tasks: [{ title: "Unu" }, { title: "Doi", priority: "High" }] }, { path: BATCH_PATH, ip: "203.0.113.7" });
+  assert.equal(res.status, 201);
+  assert.deepEqual(await res.json(), { ids: ["ext1", "ext2"], duplicates: 0, status: "accepted" });
+  assert.equal(s.calls.length, 0, "the single-task call is not used");
+  assert.deepEqual(s.batchCalls, [{
+    keySha256: KEY_SHA,
+    payloads: [
+      { title: "Unu", description: "", links: [], deadline: null, priority: "Normal" },
+      { title: "Doi", description: "", links: [], deadline: null, priority: "High" },
+    ],
+    remoteIp: "203.0.113.7",
+  }]);
+});
+
+test("batch: one invalid task refuses everything, names its position, and nothing reaches the database", async (t) => {
+  const s = await start(t);
+  const res = await s.post({ tasks: [{ title: "bun" }, { title: "x", assignee: "admin" }] }, { path: BATCH_PATH });
+  assert.equal(res.status, 422);
+  const body = await res.json();
+  assert.equal(body.error, "validation_failed");
+  assert.deepEqual(body.fields.map((f) => f.field), ["tasks[1].assignee"]);
+  assert.equal(s.batchCalls.length, 0);
+});
+
+test("batch: needs a valid key, like the single-task path", async (t) => {
+  const s = await start(t, { submitBatch: () => ({ result: "invalid_key" }) });
+  assert.equal((await s.post({ tasks: [{ title: "x" }] }, { path: BATCH_PATH, key: null })).status, 401);
+  assert.equal(s.batchCalls.length, 0);
+  assert.equal((await s.post({ tasks: [{ title: "x" }] }, { path: BATCH_PATH })).status, 401);
+});
+
+test("batch: answers 429 with Retry-After when the batch does not fit in the quota", async (t) => {
+  const s = await start(t, { submitBatch: () => ({ result: "quota_exceeded", retry_after: 60 }) });
+  const res = await s.post({ tasks: [{ title: "x" }] }, { path: BATCH_PATH });
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), "60");
+  assert.deepEqual(await res.json(), { error: "quota_exceeded" });
+});
+
+test("batch: answers 422 with the allowed size when the batch is larger than the source may ever send", async (t) => {
+  const s = await start(t, { submitBatch: () => ({ result: "batch_too_large", max: 20 }) });
+  const res = await s.post({ tasks: [{ title: "x" }] }, { path: BATCH_PATH });
+  assert.equal(res.status, 422);
+  assert.deepEqual(await res.json(), { error: "batch_too_large", max: 20 });
+});
+
+test("batch: has its own, larger body limit; the single-task limit is unchanged", async (t) => {
+  const s = await start(t, {
+    submitBatch: () => ({ result: "accepted", task_ids: ["ext1"], source: "arona" }),
+    config: { maxBodyBytes: 1024, maxBatchBodyBytes: 8192 },
+  });
+  const big = { title: "x", description: "y".repeat(2000) };
+  assert.equal((await s.post(big)).status, 413);
+  assert.equal((await s.post({ tasks: [big] }, { path: BATCH_PATH })).status, 201);
+  assert.equal((await s.post({ tasks: [big, big, big, big, big] }, { path: BATCH_PATH })).status, 413);
+});
+
+test("batch: only POST is allowed and a database failure leaks nothing", async (t) => {
+  const s = await start(t, { submitBatch: () => { throw new Error("connect ECONNREFUSED 172.18.0.4:5432"); } });
+  const get = await fetch(s.base + BATCH_PATH, { headers: { Authorization: "Bearer " + KEY } });
+  assert.equal(get.status, 405);
+  assert.equal(get.headers.get("allow"), "POST");
+  const res = await s.post({ tasks: [{ title: "x" }] }, { path: BATCH_PATH });
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "unavailable" });
+});
+
+test("batch: logs one line with the number of tasks and no task content", async (t) => {
+  const s = await start(t, { submitBatch: () => ({ result: "accepted", task_ids: ["ext1", "ext2"], source: "arona" }) });
+  await s.post({ tasks: [{ title: "Titlu secret" }, { title: "Alt secret" }] }, { path: BATCH_PATH });
+  assert.equal(s.logs.length, 1);
+  assert.equal(s.logs[0].status, 201);
+  assert.equal(s.logs[0].count, 2);
+  assert.equal(s.logs[0].source, "arona");
+  assert.equal(JSON.stringify(s.logs[0]).includes("secret"), false);
 });

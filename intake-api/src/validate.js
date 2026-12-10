@@ -2,12 +2,18 @@
 // so a caller cannot smuggle internal task fields (assignee, status, _deleted, ...).
 
 export const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
-const ALLOWED_FIELDS = ["title", "description", "links", "deadline", "priority"];
+export const STATUSES = ["To Do", "In Progress", "Review", "Done"];
+const ALLOWED_FIELDS = ["title", "description", "links", "deadline", "priority", "external_id", "shop", "task_type"];
 
 const MAX_TITLE = 200;
 const MAX_DESCRIPTION = 5000;
 const MAX_LINKS = 10;
 const MAX_LINK_LENGTH = 2000;
+const MAX_OPTION = 100;
+const MAX_COMMENT = 2000;
+const MAX_REASON = 500;
+const REF = /^[A-Za-z0-9._:-]{1,64}$/;
+const CURSOR = /^[0-9]{20}_ext[0-9a-f]{20}$/;
 
 const ANY_CONTROL = /[\u0000-\u001f\u007f]/;
 const CONTROL_EXCEPT_NEWLINE_TAB = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -28,6 +34,11 @@ export function isHttpUrl(value) {
   if (!url.hostname) return false;
   if (url.username || url.password) return false;
   return true;
+}
+
+// A task id or the caller's own reference; the only two ways to name a task.
+export function isRef(value) {
+  return typeof value === "string" && REF.test(value);
 }
 
 export function isCalendarDate(value) {
@@ -88,6 +99,146 @@ export function validateTaskInput(body) {
     else priority = body.priority;
   }
 
+  let externalId = null;
+  if (body.external_id !== undefined) {
+    if (!isRef(body.external_id)) fail("external_id", "1 to 64 characters: letters, digits, . _ : -");
+    else externalId = body.external_id;
+  }
+
+  // Whether the value is one this caller may use is decided in the database.
+  const option = (field) => {
+    if (body[field] === undefined) return null;
+    const text = typeof body[field] === "string" ? body[field].trim() : "";
+    if (text.length < 1 || text.length > MAX_OPTION || ANY_CONTROL.test(text)) {
+      fail(field, "text, 1 to " + MAX_OPTION + " characters; see /external/v1/options");
+      return null;
+    }
+    return text;
+  };
+  const shop = option("shop");
+  const taskType = option("task_type");
+
   if (errors.length) return { ok: false, errors };
-  return { ok: true, value: { title, description, links, deadline, priority } };
+  const value = { title, description, links, deadline, priority };
+  if (shop !== null) value.shop = shop;
+  if (taskType !== null) value.task_type = taskType;
+  return { ok: true, value, externalId };
+}
+
+export const MAX_BATCH = 50;
+
+// A batch is all-or-nothing: every task is checked with the single-task rules
+// and one invalid task refuses the whole request. Errors name the position.
+export function validateBatchInput(body) {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, errors: [{ field: "body", message: "must be a JSON object" }] };
+  }
+  const errors = [];
+  for (const key of Object.keys(body)) {
+    if (key !== "tasks") errors.push({ field: key, message: "unknown field" });
+  }
+  if (!Array.isArray(body.tasks) || body.tasks.length < 1 || body.tasks.length > MAX_BATCH) {
+    errors.push({ field: "tasks", message: "required, list of 1 to " + MAX_BATCH + " tasks" });
+    return { ok: false, errors };
+  }
+  const value = [];
+  const seen = new Set();
+  body.tasks.forEach((task, i) => {
+    const checked = validateTaskInput(task);
+    if (checked.ok) {
+      if (checked.externalId === null) return value.push(checked.value);
+      if (seen.has(checked.externalId)) return errors.push({ field: "tasks[" + i + "].external_id", message: "used twice in this batch" });
+      seen.add(checked.externalId);
+      // The reference travels inside its task so the database can match them up.
+      return value.push(Object.assign({}, checked.value, { external_id: checked.externalId }));
+    }
+    for (const e of checked.errors) {
+      errors.push({ field: e.field === "body" ? "tasks[" + i + "]" : "tasks[" + i + "]." + e.field, message: e.message });
+    }
+  });
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value };
+}
+
+// Changes a caller may ask for on its own tasks. `kind` comes from the route,
+// never from the body. Each kind has a fixed list of fields.
+const CHANGE_FIELDS = { update: ["deadline", "priority"], comment: ["text"], cancel: ["reason"], approve: ["comment"] };
+
+function optionalText(body, field, max, fail) {
+  if (body[field] === undefined) return "";
+  if (typeof body[field] !== "string" || body[field].length > max || CONTROL_EXCEPT_NEWLINE_TAB.test(body[field])) {
+    fail(field, "text, at most " + max + " characters");
+    return "";
+  }
+  return body[field].trim();
+}
+
+export function validateChangeInput(kind, body) {
+  if (!CHANGE_FIELDS[kind] || body === null || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, errors: [{ field: "body", message: "must be a JSON object" }] };
+  }
+  const errors = [];
+  const fail = (field, message) => errors.push({ field, message });
+  for (const key of Object.keys(body)) {
+    if (!CHANGE_FIELDS[kind].includes(key)) fail(key, "unknown field");
+  }
+  const value = { kind };
+
+  if (kind === "update") {
+    if (body.deadline !== undefined) {
+      if (!isCalendarDate(body.deadline)) fail("deadline", "date as YYYY-MM-DD");
+      else value.deadline = body.deadline;
+    }
+    if (body.priority !== undefined) {
+      if (!PRIORITIES.includes(body.priority)) fail("priority", "one of " + PRIORITIES.join(", "));
+      else value.priority = body.priority;
+    }
+    if (body.deadline === undefined && body.priority === undefined) fail("body", "deadline or priority is required");
+  } else if (kind === "comment") {
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (text.length < 1 || text.length > MAX_COMMENT || CONTROL_EXCEPT_NEWLINE_TAB.test(text)) {
+      fail("text", "required, text, 1 to " + MAX_COMMENT + " characters");
+    } else value.text = text;
+  } else if (kind === "cancel") {
+    value.reason = optionalText(body, "reason", MAX_REASON, fail);
+  } else {
+    value.comment = optionalText(body, "comment", MAX_COMMENT, fail);
+  }
+
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value };
+}
+
+const LIST_PARAMS = ["status", "updated_since", "cursor", "limit"];
+
+export function validateListQuery(params) {
+  const errors = [];
+  const fail = (field, message) => errors.push({ field, message });
+  for (const key of new Set(params.keys())) {
+    if (!LIST_PARAMS.includes(key)) fail(key, "unknown parameter");
+  }
+  const value = { status: null, updatedSince: null, cursor: null, limit: 50 };
+
+  if (params.has("status")) {
+    if (!STATUSES.includes(params.get("status"))) fail("status", "one of " + STATUSES.join(", "));
+    else value.status = params.get("status");
+  }
+  if (params.has("updated_since")) {
+    const text = params.get("updated_since");
+    const time = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(text) ? Date.parse(text) : NaN;
+    if (Number.isNaN(time)) fail("updated_since", "date or date-time, for example 2026-12-01T00:00:00Z");
+    else value.updatedSince = new Date(time).toISOString();
+  }
+  if (params.has("cursor")) {
+    if (!CURSOR.test(params.get("cursor"))) fail("cursor", "use next_cursor from the previous answer");
+    else value.cursor = params.get("cursor");
+  }
+  if (params.has("limit")) {
+    const n = Number(params.get("limit"));
+    if (!Number.isInteger(n) || n < 1 || n > 100) fail("limit", "whole number from 1 to 100");
+    else value.limit = n;
+  }
+
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value };
 }

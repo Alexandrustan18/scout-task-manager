@@ -1,0 +1,187 @@
+# API taskuri HeyAds
+
+Creeaza, citeste si modifica taskurile voastre in HeyAds Task
+
+## Acces
+
+- Baza: `https://34-62-56-73.nip.io/external/v1`
+- Antete: `Authorization: Bearer <cheia>` si, la cererile cu corp, `Content-Type: application/json`
+- Vedeti si modificati doar taskurile create cu cheia voastra
+
+## Creare task
+
+`POST /tasks`, corp JSON de maxim 16 KB
+
+```bash
+curl -X POST https://34-62-56-73.nip.io/external/v1/tasks \
+  -H "Authorization: Bearer $HEYADS_TASK_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Banner nou pentru campania de iarna",
+    "external_id": "W-2580",
+    "description": "Format 1080x1080.",
+    "links": ["https://example.com/brief.pdf"],
+    "deadline": "2027-01-15",
+    "priority": "High",
+    "shop": "Grandia",
+    "task_type": "Landing Page"
+  }'
+```
+
+Raspuns:
+
+```json
+{"id": "extc53409582ce54714bddd", "status": "accepted"}
+```
+
+| Camp | Obligatoriu | Reguli |
+|---|---|---|
+| `title` | da | text, 1-200 caractere, un singur rand |
+| `external_id` | nu | codul vostru (de exemplu `W-2580`): 1-64 caractere, litere, cifre si `. _ : -` |
+| `description` | nu | text, maxim 5.000 caractere |
+| `links` | nu | lista de maxim 10 adrese `http://` sau `https://` |
+| `deadline` | nu | `AAAA-LL-ZZ`; implicit ziua curenta |
+| `priority` | nu | `Low`, `Normal`, `High`, `Urgent`; implicit `Normal` |
+| `shop` | nu | o valoare din `GET /options` |
+| `task_type` | nu | o valoare din `GET /options` |
+
+Fisierele se trimit ca adrese in `links`.
+
+Retrimiterea aceluiasi `external_id` intoarce taskul creat prima data, cu `"status": "duplicate"` si cod `200`. Nu se creeaza un task nou.
+
+## Mai multe taskuri intr-o cerere
+
+`POST /tasks/batch`, corp `{"tasks": [...]}` cu 1-50 de taskuri, maxim 256 KB. Fiecare task are campurile de mai sus.
+
+```bash
+curl -X POST https://34-62-56-73.nip.io/external/v1/tasks/batch \
+  -H "Authorization: Bearer $HEYADS_TASK_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tasks": [
+      {"title": "Banner 1080x1080", "external_id": "W-2581", "deadline": "2027-01-15"},
+      {"title": "Banner 1080x1920", "external_id": "W-2582", "priority": "High"}
+    ]
+  }'
+```
+
+Raspuns, cu `ids` in ordinea trimisa:
+
+```json
+{"ids": ["extc53409582ce54714bddd", "ext7a1f0c2e9b3d4e5f8a61"], "duplicates": 0, "status": "accepted"}
+```
+
+Se creeaza toate taskurile sau niciunul. Daca un task are o greseala, raspunsul `422` arata pozitia lui, de exemplu `tasks[1].title`. Taskurile cu un `external_id` deja trimis nu se creeaza din nou; `duplicates` arata cate au fost.
+
+## Valori permise
+
+`GET /options` intoarce magazinele si tipurile de task pe care le puteti folosi:
+
+```json
+{"shops": ["Grandia"], "task_types": ["Landing Page"], "priorities": ["Low", "Normal", "High", "Urgent"], "statuses": ["To Do", "In Progress", "Review", "Done"]}
+```
+
+## Citire
+
+Un task, dupa `id` sau dupa `external_id`: `GET /tasks/W-2580`
+
+```json
+{
+  "id": "extc53409582ce54714bddd",
+  "external_id": "W-2580",
+  "title": "Arona tasks: [W-2580] Banner nou pentru campania de iarna",
+  "status": "Done",
+  "assignee": "Mara",
+  "deadline": "2027-01-15",
+  "priority": "High",
+  "shop": "Grandia",
+  "task_type": "Landing Page",
+  "links": ["https://example.com/brief.pdf", "https://example.com/livrare.zip"],
+  "comments": [{"author": "Arona", "text": "Va rog varianta rosie", "at": "2026-12-11T09:00:00.000Z"}],
+  "approved": false,
+  "cancelled": false,
+  "deleted": false,
+  "created_at": "2026-12-10T10:00:00.000Z",
+  "updated_at": "2026-12-12T15:00:00.000Z",
+  "picked_up_at": "2026-12-11T08:00:00.000Z",
+  "finished_at": "2026-12-12T15:00:00.000Z"
+}
+```
+
+- `links` contine si fisierele livrate de echipa
+- `picked_up_at` este momentul in care taskul a fost preluat, `finished_at` momentul in care a ajuns `Done`
+- Imediat dupa creare raspunsul poate fi `202` cu `{"status": "pending"}`; reincercati dupa cateva secunde
+
+Lista taskurilor: `GET /tasks`, de la cea mai veche modificare la cea mai noua
+
+| Parametru | Reguli |
+|---|---|
+| `status` | `To Do`, `In Progress`, `Review` sau `Done` |
+| `updated_since` | data sau data si ora, de exemplu `2026-12-01T00:00:00Z` |
+| `limit` | 1-100; implicit 50 |
+| `cursor` | valoarea `next_cursor` din raspunsul anterior |
+
+```json
+{"tasks": [...], "next_cursor": "20261212150000123456_extc53409582ce54714bddd"}
+```
+
+Cand `next_cursor` este `null`, ati primit tot.
+
+## Modificare
+
+Toate raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`. Modificarea apare in platforma in cateva secunde.
+
+| Cerere | Corp | Efect |
+|---|---|---|
+| `PATCH /tasks/W-2580` | `{"deadline": "2027-02-01", "priority": "Urgent"}` (cel putin unul) | schimba termenul si prioritatea |
+| `POST /tasks/W-2580/comments` | `{"text": "..."}`, maxim 2.000 caractere | adauga un comentariu |
+| `POST /tasks/W-2580/cancel` | `{"reason": "..."}`, optional, maxim 500 caractere | marcheaza taskul ca anulat |
+| `POST /tasks/W-2580/approve` | `{"comment": "..."}`, optional | marcheaza livrarea ca aprobata |
+
+Anularea si aprobarea se vad la citire in `cancelled` si `approved`.
+
+## Notificari (webhook)
+
+La fiecare schimbare de status trimitem un `POST` catre adresa voastra `https://`:
+
+```json
+{"event": "task.status_changed", "event_id": 12, "id": "extc53409582ce54714bddd", "external_id": "W-2580", "status": "Done", "previous_status": "In Progress", "at": "2026-12-12T15:00:00.000Z"}
+```
+
+- Antetul `X-HeyAds-Signature` este `sha256=` urmat de HMAC-SHA256 al corpului, calculat cu secretul primit de la noi
+- Raspundeti cu un cod `2xx` in 5 secunde; altfel reincercam de pana la 7 ori in 24 de ore
+- `event_id` este unic; folositi-l ca sa ignorati o notificare primita de doua ori
+
+## In platforma
+
+- Titlul primeste prefixul `Arona tasks: ` si codul vostru, de exemplu `Arona tasks: [W-2580] Banner nou`
+- Eticheta: `arona-tasks`
+- Status initial: `To Do`
+
+## Testare
+
+Folositi cheia de test, pe aceleasi adrese. Taskurile ajung intr-un cont de proba, cu prefixul `TEST Arona: ` si eticheta `arona-test`. Limitele sunt aceleasi.
+
+## Raspunsuri
+
+| Cod | Inseamna | Ce faceti |
+|---|---|---|
+| `200` | citire reusita sau `external_id` deja trimis | folositi raspunsul |
+| `201` | task primit | pastrati `id` |
+| `202` | modificare primita sau task in curs de creare | reincercati citirea dupa cateva secunde |
+| `400` | JSON invalid | corectati corpul |
+| `401` | cheie gresita | verificati `Authorization` |
+| `404` | taskul nu exista la cheia voastra | verificati `id` sau `external_id` |
+| `413` | corp peste 16 KB (256 KB la batch) | scurtati cererea |
+| `415` | `Content-Type` gresit | folositi `application/json` |
+| `422` | camp gresit | vedeti lista `fields` din raspuns |
+| `429` | limita atinsa | asteptati secundele din `Retry-After` |
+| `503` | problema temporara | reincercati mai tarziu |
+
+## Limite
+
+- 60 taskuri noi pe minut
+- 300 taskuri noi in 24 de ore
+- 60 modificari pe minut
+- 60 cereri pe minut pe adresa IP
+- 50 taskuri intr-o cerere batch
