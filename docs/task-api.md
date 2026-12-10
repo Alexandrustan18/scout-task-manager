@@ -78,7 +78,7 @@ Se creeaza toate taskurile sau niciunul. Daca un task are o greseala, raspunsul 
 `GET /options` intoarce magazinele si tipurile de task pe care le puteti folosi:
 
 ```json
-{"shops": ["Grandia"], "task_types": ["Landing Page"], "priorities": ["Low", "Normal", "High", "Urgent"], "statuses": ["To Do", "In Progress", "Review", "Done"]}
+{"shops": ["Grandia"], "task_types": ["Landing Page"], "priorities": ["Low", "Normal", "High", "Urgent"], "statuses": ["To Do", "In Progress", "Asteapta Arona", "Review", "Done"]}
 ```
 
 ## Citire
@@ -109,6 +109,7 @@ Un task, dupa `id` sau dupa `external_id`: `GET /tasks/W-2580`
 ```
 
 - `links` contine si fisierele livrate de echipa
+- Statusul `Asteapta Arona` inseamna ca echipa are nevoie de un raspuns de la voi ca sa continue; raspundeti cu un comentariu pe task
 - `picked_up_at` este momentul in care taskul a fost preluat, `finished_at` momentul in care a ajuns `Done`
 - Imediat dupa creare raspunsul poate fi `202` cu `{"status": "pending"}`; reincercati dupa cateva secunde
 
@@ -116,7 +117,7 @@ Lista taskurilor: `GET /tasks`, de la cea mai veche modificare la cea mai noua
 
 | Parametru | Reguli |
 |---|---|
-| `status` | `To Do`, `In Progress`, `Review` sau `Done` |
+| `status` | `To Do`, `In Progress`, `Asteapta Arona`, `Review` sau `Done` |
 | `updated_since` | data sau data si ora, de exemplu `2026-12-01T00:00:00Z` |
 | `limit` | 1-100; implicit 50 |
 | `cursor` | valoarea `next_cursor` din raspunsul anterior |

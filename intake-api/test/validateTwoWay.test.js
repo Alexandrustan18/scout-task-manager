@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  validateTaskInput, validateBatchInput, validateChangeInput, validateListQuery, isRef,
+  validateTaskInput, validateBatchInput, validateChangeInput, validateListQuery, isRef, STATUSES,
 } from "../src/validate.js";
 
 const fieldsOf = (r) => r.errors.map((e) => e.field);
@@ -84,4 +84,11 @@ test("list query: optional status, updated_since, cursor and limit", () => {
   assert.deepEqual(fieldsOf(validateListQuery(new URLSearchParams("limit=101"))), ["limit"]);
   assert.deepEqual(fieldsOf(validateListQuery(new URLSearchParams("cursor=x"))), ["cursor"]);
   assert.deepEqual(fieldsOf(validateListQuery(new URLSearchParams("assignee=mara"))), ["assignee"]);
+});
+
+test("the waiting-for-client status is a known status and a valid list filter", () => {
+  assert.equal(STATUSES.includes("Asteapta Arona"), true);
+  const r = validateListQuery(new URLSearchParams({ status: "Asteapta Arona" }));
+  assert.equal(r.ok, true);
+  assert.equal(r.value.status, "Asteapta Arona");
 });

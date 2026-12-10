@@ -462,7 +462,10 @@ var DEF_TEAM = {
   mara_poze: { name: "Mara Poze", role: "member", password: "marapoze2024", color: "#0891B2", pm: "carla" },
 };
 var DEF_SHOPS = ["Grandia", "Bonhaus", "Casa Ofertelor", "Gento", "MagDeal", "Reduceri Bune", "Apreciat"];
-var STATUSES = ["To Do", "In Progress", "Review", "Done"];
+// ST_WAIT: the team cannot continue until the client (Arona) answers. The task timer
+// stops while a task is in it; external clients see it through the task API and webhook.
+var ST_WAIT = "Asteapta Arona";
+var STATUSES = ["To Do", "In Progress", ST_WAIT, "Review", "Done"];
 var PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 var DEF_PLATFORMS = ["Meta Ads", "TikTok Ads", "Google Ads", "Shopify", "Creativ", "UGC", "Foto Produs", "Altele"];
 var DEF_TASK_TYPES = ["Ad Creation", "Product Launch", "Creative", "Copy", "Landing Page", "Tracking/Pixel", "Raportare", "General"];
@@ -471,9 +474,9 @@ var RECUR_OPTS = ["Zilnic", "Saptamanal", "Lunar"];
 var ROLES = ["admin", "pm", "member"];
 var COLORS = ["#16A34A", "#2563EB", "#DB2777", "#059669", "#D97706", "#7C3AED", "#EA580C", "#DC2626", "#0891B2", "#6366F1", "#EC4899", "#14B8A6"];
 var PC = { Low: "#94A3B8", Normal: "#2563EB", High: "#EA580C", Urgent: "#DC2626" };
-var SC = { "To Do": "#94A3B8", "In Progress": "#2563EB", Review: "#D97706", Done: "#16A34A" };
-var SBG = { "To Do": "#F8FAFC", "In Progress": "#EFF6FF", Review: "#FFFBEB", Done: "#ECFDF5" };
-var SI = { "To Do": "o", "In Progress": "~", Review: "?", Done: "*" };
+var SC = { "To Do": "#94A3B8", "In Progress": "#2563EB", "Asteapta Arona": "#7C3AED", Review: "#D97706", Done: "#16A34A" };
+var SBG = { "To Do": "#F8FAFC", "In Progress": "#EFF6FF", "Asteapta Arona": "#F5F3FF", Review: "#FFFBEB", Done: "#ECFDF5" };
+var SI = { "To Do": "o", "In Progress": "~", "Asteapta Arona": "!", Review: "?", Done: "*" };
 var GR = "#0C7E3E";
 var _globalUserXP = {}; // shared ref for Av component to read levels
 
@@ -2435,7 +2438,7 @@ export default function App() {
   var grouped = useMemo(function() {
     var s = filtered.slice().sort(function(a, b) {
       var pOrder = { Urgent: 0, High: 1, Normal: 2, Low: 3 };
-      var sOrder = { "In Progress": 0, Review: 1, "To Do": 2, Done: 3 };
+      var sOrder = { "In Progress": 0, Review: 1, "To Do": 2, "Asteapta Arona": 3, Done: 4 };
       if (sOrder[a.status] !== sOrder[b.status]) return sOrder[a.status] - sOrder[b.status];
       if (pOrder[a.priority] !== pOrder[b.priority]) return pOrder[a.priority] - pOrder[b.priority];
       if (!a.deadline && !b.deadline) return 0; if (!a.deadline) return 1; if (!b.deadline) return -1;
@@ -2685,7 +2688,7 @@ export default function App() {
         return p;
       });
     }
-    if (st === "Done" || st === "To Do") {
+    if (st === "Done" || st === "To Do" || st === ST_WAIT) {
       // Bug 4 fix: read latest timer state INSIDE the setter callback (no stale closure)
       // and cap elapsed at 8 hours to prevent phantom inflation from abandoned timers.
       var capturedEl = 0;
@@ -5360,8 +5363,8 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
 
   var renderSection = function(groups, title, color, icon, pinnedOvTasks) {
     var hasUrgent = groups["Urgent"] && groups["Urgent"].length > 0;
-    var hasActive = hasUrgent || (groups["In Progress"] && groups["In Progress"].length > 0) || (groups["Review"] && groups["Review"].length > 0) || (groups["To Do"] && groups["To Do"].length > 0);
-    var totalActive = (groups["Urgent"] || []).length + (groups["In Progress"] || []).length + (groups["Review"] || []).length + (groups["To Do"] || []).length;
+    var hasActive = hasUrgent || (groups["In Progress"] && groups["In Progress"].length > 0) || (groups["Review"] && groups["Review"].length > 0) || (groups["To Do"] && groups["To Do"].length > 0) || (groups[ST_WAIT] && groups[ST_WAIT].length > 0);
+    var totalActive = (groups["Urgent"] || []).length + (groups["In Progress"] || []).length + (groups["Review"] || []).length + (groups["To Do"] || []).length + (groups[ST_WAIT] || []).length;
     return <div>
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14, paddingBottom: 8, borderBottom: "2px solid " + color + "20" }}>
         <div style={{ width: 32, height: 32, borderRadius: 8, background: color + "18", display: "flex", alignItems: "center", justifyContent: "center" }}><Ic d={icon} size={16} color={color} /></div>
@@ -5375,7 +5378,7 @@ function TasksPage({ fProps, grouped, filtered, user, team, onEdit, onView, onDe
         <div style={Object.assign({}, S.groupHdr, { color: "#DC2626" })}><span style={{ display: "flex", alignItems: "center", gap: 8 }}><span style={{ width: 10, height: 10, borderRadius: "50%", background: "#DC2626", animation: "pulse 2s infinite" }} />URGENT</span><span style={S.countBadge}>{groups["Urgent"].length}</span></div>
         {groups["Urgent"].map(function(t) { return <TRow key={t.id} t={t} user={user} team={team} onEdit={onEdit} onView={onView} onDel={onDel} onDup={onDup} onChgSt={onChgSt} isMob={isMob} secs={getTS(t.id)} running={timers[t.id] && timers[t.id].running} togTimer={function() { togTimer(t.id); }} bulkMode={bulkMode} isSelected={selectedTasks && selectedTasks.includes(t.id)} toggleSel={toggleSel} canEdit={canEdit} canDelete={canDelete} onExplode={onExplode} allTasks={tasks} />; })}
       </div>}
-      {["In Progress", "Review", "To Do"].map(function(status) {
+      {["In Progress", "Review", "To Do", ST_WAIT].map(function(status) {
         var sectionTasks = groups[status];
         if (!sectionTasks || sectionTasks.length === 0) return null;
         return <div key={status} style={{ marginBottom: 20 }}>
@@ -5449,7 +5452,7 @@ function KanbanPage({ fProps, tasks, user, team, onView, onEdit, onDel, onDup, o
 
   return <div>
     <FiltersBar {...fProps} noStatus />
-    <div style={{ display: "grid", gridTemplateColumns: isMob ? "1fr" : "repeat(4,1fr)", gap: 14, alignItems: "start" }}>
+    <div style={{ display: "grid", gridTemplateColumns: isMob ? "1fr" : "repeat(" + STATUSES.length + ",1fr)", gap: 14, alignItems: "start" }}>
       {STATUSES.map(function(st) {
         var col = visibleTasks.filter(function(t) { return t.status === st; });
         var isOver = dropTarget === st;
@@ -8478,7 +8481,7 @@ function BrandStatsPage({ tasks, team, shops, timers, isMob }) {
       <Card>
         <div style={{ fontSize: 13, fontWeight: 700, color: "#1E293B", marginBottom: 14 }}>Status si Statistici</div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 14 }}>
-          {["To Do", "In Progress", "Review", "Done"].map(function(st) {
+          {STATUSES.map(function(st) {
             return <div key={st} style={{ padding: "8px", background: (SC[st] || "#94A3B8") + "12", borderRadius: 6, textAlign: "center" }}>
               <div style={{ fontSize: 18, fontWeight: 800, color: SC[st] || "#94A3B8" }}>{statusBreakdown[st] || 0}</div>
               <div style={{ fontSize: 10, color: "#64748B" }}>{st}</div>

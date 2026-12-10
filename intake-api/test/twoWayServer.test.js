@@ -128,7 +128,7 @@ test("options: the caller's shops and task types, plus priorities and statuses",
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), {
     shops: ["Grandia"], task_types: ["Landing Page"],
-    priorities: ["Low", "Normal", "High", "Urgent"], statuses: ["To Do", "In Progress", "Review", "Done"],
+    priorities: ["Low", "Normal", "High", "Urgent"], statuses: ["To Do", "In Progress", "Asteapta Arona", "Review", "Done"],
   });
 });
 

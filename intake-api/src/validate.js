@@ -2,7 +2,8 @@
 // so a caller cannot smuggle internal task fields (assignee, status, _deleted, ...).
 
 export const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
-export const STATUSES = ["To Do", "In Progress", "Review", "Done"];
+// "Asteapta Arona": the team is blocked until the client answers.
+export const STATUSES = ["To Do", "In Progress", "Asteapta Arona", "Review", "Done"];
 const ALLOWED_FIELDS = ["title", "description", "links", "deadline", "priority", "external_id", "shop", "task_type"];
 
 const MAX_TITLE = 200;
