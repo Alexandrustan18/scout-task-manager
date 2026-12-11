@@ -10,6 +10,7 @@ const SQL = {
   listTasks: "select intake.list_tasks($1, $2, $3::timestamptz, $4, $5) as outcome",
   listOptions: "select intake.list_options($1) as outcome",
   submitChange: "select intake.submit_change($1, $2, $3::jsonb, $4) as outcome",
+  changeOutcome: "select intake.change_outcome($1, $2) as outcome",
 };
 
 export function createDb({ connectionString }) {
@@ -37,6 +38,8 @@ export function createDb({ connectionString }) {
     listOptions: ({ keySha256 }) => run("listOptions", [keySha256]),
     submitChange: ({ keySha256, ref, change, remoteIp }) =>
       run("submitChange", [keySha256, ref, JSON.stringify(change), remoteIp]),
+    // What happened to a change this key queued: pending, done, rejected (with the reason) or failed.
+    changeOutcome: ({ keySha256, changeId }) => run("changeOutcome", [keySha256, changeId]),
     close() {
       return pool.end();
     },

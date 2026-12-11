@@ -131,15 +131,33 @@ Cand `next_cursor` este `null`, ati primit tot.
 
 ## Modificare
 
-Toate raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`. Modificarea apare in platforma in cateva secunde.
+Raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`; modificarea apare in platforma in cateva secunde. Editarea continutului (`title`, `description`, `links`, `shop`, `task_type`) raspunde dupa ce este facuta: `200` cu `"status": "applied"`.
 
 | Cerere | Corp | Efect |
 |---|---|---|
-| `PATCH /tasks/W-2580` | `{"deadline": "2027-02-01", "priority": "Urgent"}` (cel putin unul) | schimba termenul si prioritatea |
+| `PATCH /tasks/W-2580` | unul sau mai multe campuri din tabelul de mai jos | modifica taskul |
 | `POST /tasks/W-2580/comments` | `{"text": "..."}`, maxim 2.000 caractere | adauga un comentariu |
 | `POST /tasks/W-2580/cancel` | `{"reason": "..."}`, optional, maxim 500 caractere | muta taskul in statusul `Anulat` |
 | `POST /tasks/W-2580/approve` | `{"comment": "..."}`, optional | marcheaza livrarea ca aprobata |
 
+Campuri pentru `PATCH`; trimiteti doar ce se schimba, restul raman neatinse:
+
+| Camp | Cand | Reguli |
+|---|---|---|
+| `title`, `description`, `links`, `shop`, `task_type` | cat timp taskul este in `To Do` | aceleasi ca la creare; `links` inlocuieste toata lista |
+| `deadline`, `priority` | in orice status | aceleasi ca la creare |
+
+```bash
+curl -X PATCH https://34-62-56-73.nip.io/external/v1/tasks/W-2580 \
+  -H "Authorization: Bearer $HEYADS_TASK_KEY" -H "Content-Type: application/json" \
+  -d '{"title": "Banner campanie - varianta noua", "description": "Text actualizat"}'
+```
+
+- Editarea raspunde in 1-3 secunde cu rezultatul final: `200` cu `{"id": "...", "change_id": 7, "status": "applied"}` inseamna ca taskul este modificat
+- Dupa ce taskul a fost preluat, editarea raspunde `409` cu `{"error": "task_not_editable", "status": "In Progress"}` si taskul ramane neschimbat; indicatiile suplimentare se trimit cu `POST /tasks/W-2580/comments`
+- Un raspuns `202` la editare inseamna ca modificarea este inca in lucru; cititi taskul dupa cateva secunde
+- Titlul pastreaza prefixul si referinta dvs.: trimiteti doar textul titlului
+- Echipa vede pe task o nota cu ce campuri s-au modificat
 - Anularea schimba statusul in `Anulat`, deci primiti si notificarea de status; la citire `cancelled` este `true`
 - Anularea sterge o aprobare data anterior
 - Un task `Done` se anuleaza doar din platforma: `cancel` raspunde `409` cu `{"error": "task_done"}`
@@ -225,6 +243,8 @@ Folositi cheia de test, pe aceleasi adrese. Taskurile ajung intr-un cont de prob
 | `401` | cheie gresita | verificati `Authorization` |
 | `404` | taskul nu exista la cheia voastra | verificati `id` sau `external_id` |
 | `409` `task_change_limit` | taskul a ajuns la 500 de modificari | scrieti-ne pentru acest task |
+| `409` `task_not_editable` | editare pe un task care nu mai este in `To Do` | trimiteti un comentariu |
+| `409` `change_rejected` | editare pe un task sters din platforma | scrieti-ne |
 | `409` `task_cancelled` | aprobare pe un task anulat | scrieti-ne sa il redeschidem |
 | `409` `task_done` | anulare pe un task `Done` | scrieti-ne |
 | `413` | corp peste 16 KB (256 KB la batch) | scurtati cererea |

@@ -10,7 +10,7 @@ const TASK = { id: "ext0123456789abcdef0123", external_id: "W-2580", title: "Aro
 
 // Real HTTP server on a free port; only the database calls are replaced.
 async function start(t, fns = {}, config) {
-  const calls = { submit: [], submitBatch: [], getTask: [], listTasks: [], listOptions: [], submitChange: [] };
+  const calls = { submit: [], submitBatch: [], getTask: [], listTasks: [], listOptions: [], submitChange: [], changeOutcome: [] };
   const defaults = {
     submit: () => ({ result: "accepted", task_id: TASK.id, source: "arona" }),
     submitBatch: (a) => ({ result: "accepted", task_ids: a.payloads.map((_, i) => "ext" + i), duplicates: 0, source: "arona" }),
@@ -18,6 +18,7 @@ async function start(t, fns = {}, config) {
     listTasks: () => ({ result: "ok", tasks: [TASK], next_cursor: null, source: "arona" }),
     listOptions: () => ({ result: "ok", shops: ["Grandia"], task_types: ["Landing Page"], source: "arona" }),
     submitChange: () => ({ result: "accepted", task_id: TASK.id, change_id: 7, source: "arona" }),
+    changeOutcome: () => ({ result: "ok", status: "done", error: null, task_status: "To Do" }),
   };
   const injected = {};
   for (const name of Object.keys(defaults)) {
@@ -149,6 +150,67 @@ test("change deadline and priority: answers 202 and queues exactly those fields"
   assert.deepEqual(s.calls.submitChange, [{
     keySha256: KEY_SHA, ref: "W-2580", change: { kind: "update", deadline: "2027-02-01", priority: "Urgent" }, remoteIp: "203.0.113.7",
   }]);
+});
+
+const FAST = { editWaitMs: 200, editPollMs: 5 };
+
+test("edit: title, description, links, shop and task type are queued as one update and answered 200 once applied", async (t) => {
+  let polls = 0;
+  const s = await start(t, { changeOutcome: () => (++polls < 3 ? { result: "ok", status: "pending" } : { result: "ok", status: "done" }) }, FAST);
+  const body = { title: "Banner nou", description: "Text nou", links: ["https://arona.ro/brief"], shop: "Grandia", task_type: "Landing Page" };
+  const res = await s.call("PATCH", "/tasks/W-2580", body);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "applied" });
+  assert.deepEqual(s.calls.submitChange.map((c) => c.change), [Object.assign({ kind: "update" }, body)]);
+  assert.equal(polls, 3);
+  assert.deepEqual(s.calls.changeOutcome[0], { keySha256: KEY_SHA, changeId: 7 });
+});
+
+test("edit: when the task is picked up in the same seconds, the request itself answers 409 task_not_editable", async (t) => {
+  const s = await start(t, { changeOutcome: () => ({ result: "ok", status: "rejected", error: "task_not_editable", task_status: "In Progress" }) }, FAST);
+  const res = await s.call("PATCH", "/tasks/W-2580", { title: "Banner nou", deadline: "2027-02-01" });
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: "task_not_editable", status: "In Progress" });
+  assert.equal(s.logs.at(-1).result, "task_not_editable");
+});
+
+test("edit: refused for another reason answers 409 change_rejected with the reason", async (t) => {
+  const s = await start(t, { changeOutcome: () => ({ result: "ok", status: "rejected", error: "task_deleted", task_status: null }) }, FAST);
+  const res = await s.call("PATCH", "/tasks/W-2580", { title: "Banner nou" });
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: "change_rejected", reason: "task_deleted" });
+});
+
+test("edit: still waiting after the time limit answers 202 accepted; a failed lookup does too", async (t) => {
+  const slow = await start(t, { changeOutcome: () => ({ result: "ok", status: "pending" }) }, { editWaitMs: 30, editPollMs: 5 });
+  const res = await slow.call("PATCH", "/tasks/W-2580", { title: "Banner nou" });
+  assert.equal(res.status, 202);
+  assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "accepted" });
+  assert.ok(slow.calls.changeOutcome.length >= 2);
+  const broken = await start(t, { changeOutcome: () => { throw new Error("db down"); } }, { editWaitMs: 30, editPollMs: 5 });
+  assert.equal((await broken.call("PATCH", "/tasks/W-2580", { title: "Banner nou" })).status, 202);
+});
+
+test("deadline and priority alone, comments, cancel and approve answer at once without waiting", async (t) => {
+  const s = await start(t, {}, FAST);
+  assert.equal((await s.call("PATCH", "/tasks/W-2580", { deadline: "2027-02-01" })).status, 202);
+  assert.equal((await s.call("POST", "/tasks/W-2580/comments", { text: "x" })).status, 202);
+  assert.equal((await s.call("POST", "/tasks/W-2580/cancel")).status, 202);
+  assert.equal(s.calls.changeOutcome.length, 0);
+});
+
+test("edit: a task the team already picked up answers 409 task_not_editable with its status", async (t) => {
+  const s = await start(t, { submitChange: () => ({ result: "task_not_editable", status: "In Progress", source: "arona" }) });
+  const res = await s.call("PATCH", "/tasks/W-2580", { title: "Banner nou" });
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: "task_not_editable", status: "In Progress" });
+});
+
+test("edit: a shop outside the caller's list answers 422 naming the field", async (t) => {
+  const s = await start(t, { submitChange: () => ({ result: "invalid_option", field: "shop", source: "arona" }) });
+  const res = await s.call("PATCH", "/tasks/W-2580", { shop: "Alt magazin" });
+  assert.equal(res.status, 422);
+  assert.deepEqual((await res.json()).fields.map((f) => f.field), ["shop"]);
 });
 
 test("change: a field outside the list is refused and nothing is queued", async (t) => {

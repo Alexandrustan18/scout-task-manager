@@ -21,7 +21,14 @@ const DEFAULTS = {
   ipWindowMs: 60_000,
   authFailLimit: 10, // failed keys per address per window
   authFailWindowMs: 10 * 60_000,
+  editWaitMs: 8_000, // how long an edit request waits to learn whether it was applied
+  editPollMs: 250,
 };
+
+// The fields of an update that say what the task asks for. They may change only
+// while the task waits in "To Do", so the caller is told what really happened.
+const EDIT_FIELDS = ["title", "description", "links", "shop", "task_type"];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function defaultLog(entry) {
   console.log(JSON.stringify(entry));
@@ -73,7 +80,7 @@ function readBody(req, maxBytes) {
  * one database function call, and the key is checked there, not here. A caller
  * can reach only the tasks created with its own key.
  */
-export function createApp({ submit, submitBatch, getTask, listTasks, listOptions, submitChange, config = {}, log = defaultLog, now = Date.now }) {
+export function createApp({ submit, submitBatch, getTask, listTasks, listOptions, submitChange, changeOutcome, config = {}, log = defaultLog, now = Date.now }) {
   const cfg = Object.assign({}, DEFAULTS, config);
   const ipLimiter = createRateLimiter({ limit: cfg.ipLimit, windowMs: cfg.ipWindowMs, now });
   const authFailLimiter = createRateLimiter({ limit: cfg.authFailLimit, windowMs: cfg.authFailWindowMs, now });
@@ -153,6 +160,8 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
         return send(res, 409, { error: "task_cancelled" });
       case "task_done":
         return send(res, 409, { error: "task_done" });
+      case "task_not_editable":
+        return send(res, 409, { error: "task_not_editable", status: String(outcome.status || "") });
       case "batch_too_large":
         return send(res, 422, { error: "batch_too_large", max: outcome.max });
       case "invalid_option":
@@ -239,6 +248,30 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
     );
   }
 
+  // The application applies queued changes every few seconds and may find the
+  // task picked up in the meantime. An edit waits for that verdict, so a refusal
+  // reaches the caller in the answer to its own request. If the verdict is not
+  // in by the time limit, the answer stays "accepted".
+  async function settleEdit(accepted, keySha256) {
+    const deadline = Date.now() + cfg.editWaitMs;
+    for (;;) {
+      let found = null;
+      try {
+        found = await changeOutcome({ keySha256, changeId: accepted.change_id });
+      } catch {
+        return accepted;
+      }
+      const status = found && found.result === "ok" ? found.status : null;
+      if (status === "done") return Object.assign({}, accepted, { result: "applied" });
+      if (status === "rejected") {
+        if (found.error === "task_not_editable") return { result: "task_not_editable", source: accepted.source, status: found.task_status };
+        return { result: "change_rejected", source: accepted.source, reason: String(found.error || "") };
+      }
+      if (status !== "pending" || Date.now() + cfg.editPollMs > deadline) return accepted;
+      await sleep(cfg.editPollMs);
+    }
+  }
+
   async function handleChange(req, res, ip, meta, ref, kind) {
     const auth = authorize(req, res, ip);
     const json = auth && await readJson(req, res, cfg.maxBodyBytes, { allowEmpty: true });
@@ -246,10 +279,18 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
     const checked = validateChangeInput(kind, json.body);
     if (!checked.ok) return invalid(res, checked.errors);
     meta.kind = kind;
+    const isEdit = kind === "update" && EDIT_FIELDS.some((field) => checked.value[field] !== undefined);
     return forward(
       res, meta, auth,
-      () => submitChange({ keySha256: auth.keySha256, ref, change: checked.value, remoteIp: ip }),
-      { accepted: (o) => [202, { id: o.task_id, change_id: o.change_id, status: "accepted" }] }
+      async () => {
+        const outcome = await submitChange({ keySha256: auth.keySha256, ref, change: checked.value, remoteIp: ip });
+        return isEdit && changeOutcome && outcome && outcome.result === "accepted" ? settleEdit(outcome, auth.keySha256) : outcome;
+      },
+      {
+        accepted: (o) => [202, { id: o.task_id, change_id: o.change_id, status: "accepted" }],
+        applied: (o) => [200, { id: o.task_id, change_id: o.change_id, status: "applied" }],
+        change_rejected: (o) => [409, { error: "change_rejected", reason: o.reason }],
+      }
     );
   }
 

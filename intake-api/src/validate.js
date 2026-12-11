@@ -51,6 +51,53 @@ export function isCalendarDate(value) {
   return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
 }
 
+// The checks below are shared by a new task and by an edit of an existing one.
+// Each returns the cleaned value, or undefined after reporting the problem.
+function checkedTitle(value, fail) {
+  const title = value.trim();
+  if (title.length < 1 || title.length > MAX_TITLE) {
+    fail("title", "1 to " + MAX_TITLE + " characters");
+    return undefined;
+  }
+  if (ANY_CONTROL.test(title)) {
+    fail("title", "no line breaks or control characters");
+    return undefined;
+  }
+  return title;
+}
+
+function checkedDescription(value, fail) {
+  if (typeof value !== "string") fail("description", "text");
+  else if (value.length > MAX_DESCRIPTION) fail("description", "at most " + MAX_DESCRIPTION + " characters");
+  else if (CONTROL_EXCEPT_NEWLINE_TAB.test(value)) fail("description", "no control characters");
+  else return value;
+  return undefined;
+}
+
+function checkedLinks(value, fail) {
+  if (!Array.isArray(value) || value.length > MAX_LINKS) {
+    fail("links", "array of at most " + MAX_LINKS + " URLs");
+    return undefined;
+  }
+  let ok = true;
+  value.forEach((link, i) => {
+    if (isHttpUrl(link)) return;
+    ok = false;
+    fail("links[" + i + "]", "http or https URL, at most " + MAX_LINK_LENGTH + " characters, no credentials");
+  });
+  return ok ? value.slice() : undefined;
+}
+
+// A shop or task type. Whether the value is one this caller may use is decided in the database.
+function checkedOption(field, value, fail) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (text.length < 1 || text.length > MAX_OPTION || ANY_CONTROL.test(text)) {
+    fail(field, "text, 1 to " + MAX_OPTION + " characters; see /external/v1/options");
+    return undefined;
+  }
+  return text;
+}
+
 export function validateTaskInput(body) {
   if (body === null || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, errors: [{ field: "body", message: "must be a JSON object" }] };
@@ -64,30 +111,13 @@ export function validateTaskInput(body) {
 
   let title = "";
   if (typeof body.title !== "string") fail("title", "required, text");
-  else {
-    title = body.title.trim();
-    if (title.length < 1 || title.length > MAX_TITLE) fail("title", "1 to " + MAX_TITLE + " characters");
-    else if (ANY_CONTROL.test(title)) fail("title", "no line breaks or control characters");
-  }
+  else title = checkedTitle(body.title, fail) || "";
 
   let description = "";
-  if (body.description !== undefined) {
-    if (typeof body.description !== "string") fail("description", "text");
-    else if (body.description.length > MAX_DESCRIPTION) fail("description", "at most " + MAX_DESCRIPTION + " characters");
-    else if (CONTROL_EXCEPT_NEWLINE_TAB.test(body.description)) fail("description", "no control characters");
-    else description = body.description;
-  }
+  if (body.description !== undefined) description = checkedDescription(body.description, fail) || "";
 
   let links = [];
-  if (body.links !== undefined) {
-    if (!Array.isArray(body.links) || body.links.length > MAX_LINKS) fail("links", "array of at most " + MAX_LINKS + " URLs");
-    else {
-      body.links.forEach((link, i) => {
-        if (!isHttpUrl(link)) fail("links[" + i + "]", "http or https URL, at most " + MAX_LINK_LENGTH + " characters, no credentials");
-      });
-      links = body.links.slice();
-    }
-  }
+  if (body.links !== undefined) links = checkedLinks(body.links, fail) || [];
 
   let deadline = null;
   if (body.deadline !== undefined) {
@@ -107,23 +137,13 @@ export function validateTaskInput(body) {
     else externalId = body.external_id;
   }
 
-  // Whether the value is one this caller may use is decided in the database.
-  const option = (field) => {
-    if (body[field] === undefined) return null;
-    const text = typeof body[field] === "string" ? body[field].trim() : "";
-    if (text.length < 1 || text.length > MAX_OPTION || ANY_CONTROL.test(text)) {
-      fail(field, "text, 1 to " + MAX_OPTION + " characters; see /external/v1/options");
-      return null;
-    }
-    return text;
-  };
-  const shop = option("shop");
-  const taskType = option("task_type");
+  const shop = body.shop === undefined ? undefined : checkedOption("shop", body.shop, fail);
+  const taskType = body.task_type === undefined ? undefined : checkedOption("task_type", body.task_type, fail);
 
   if (errors.length) return { ok: false, errors };
   const value = { title, description, links, deadline, priority };
-  if (shop !== null) value.shop = shop;
-  if (taskType !== null) value.task_type = taskType;
+  if (shop !== undefined) value.shop = shop;
+  if (taskType !== undefined) value.task_type = taskType;
   return { ok: true, value, externalId };
 }
 
@@ -163,8 +183,15 @@ export function validateBatchInput(body) {
 }
 
 // Changes a caller may ask for on its own tasks. `kind` comes from the route,
-// never from the body. Each kind has a fixed list of fields.
-const CHANGE_FIELDS = { update: ["deadline", "priority"], comment: ["text"], cancel: ["reason"], approve: ["comment"] };
+// never from the body. Each kind has a fixed list of fields. An update may
+// replace the text, links, shop and task type of a task only while it waits in
+// "To Do" (the database decides that); deadline and priority at any time.
+const CHANGE_FIELDS = {
+  update: ["title", "description", "links", "deadline", "priority", "shop", "task_type"],
+  comment: ["text"],
+  cancel: ["reason"],
+  approve: ["comment"],
+};
 
 function optionalText(body, field, max, fail) {
   if (body[field] === undefined) return "";
@@ -187,6 +214,17 @@ export function validateChangeInput(kind, body) {
   const value = { kind };
 
   if (kind === "update") {
+    const keep = (field, checked) => {
+      if (checked !== undefined) value[field] = checked;
+    };
+    if (body.title !== undefined) {
+      if (typeof body.title !== "string") fail("title", "text");
+      else keep("title", checkedTitle(body.title, fail));
+    }
+    if (body.description !== undefined) keep("description", checkedDescription(body.description, fail));
+    if (body.links !== undefined) keep("links", checkedLinks(body.links, fail));
+    if (body.shop !== undefined) keep("shop", checkedOption("shop", body.shop, fail));
+    if (body.task_type !== undefined) keep("task_type", checkedOption("task_type", body.task_type, fail));
     if (body.deadline !== undefined) {
       if (!isCalendarDate(body.deadline)) fail("deadline", "date as YYYY-MM-DD");
       else value.deadline = body.deadline;
@@ -195,7 +233,9 @@ export function validateChangeInput(kind, body) {
       if (!PRIORITIES.includes(body.priority)) fail("priority", "one of " + PRIORITIES.join(", "));
       else value.priority = body.priority;
     }
-    if (body.deadline === undefined && body.priority === undefined) fail("body", "deadline or priority is required");
+    if (CHANGE_FIELDS.update.every((field) => body[field] === undefined)) {
+      fail("body", "at least one of " + CHANGE_FIELDS.update.join(", ") + " is required");
+    }
   } else if (kind === "comment") {
     const text = typeof body.text === "string" ? body.text.trim() : "";
     if (text.length < 1 || text.length > MAX_COMMENT || CONTROL_EXCEPT_NEWLINE_TAB.test(text)) {

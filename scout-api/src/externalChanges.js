@@ -5,13 +5,34 @@
 // never changed from outside, and the status only by "cancel", which moves the
 // task to "Anulat" (finished work cannot be cancelled). "approve" marks the task
 // (tag, comment) and the team acts on it in the application as usual.
+//
+// "update" can replace what the task asks for (title, description, links, shop,
+// task type) only while it still waits in "To Do": once someone picked it up,
+// the request they are working on stays as it was and the client adds a comment
+// instead. Deadline and priority can change at any time.
 
 import { upsertWithVersion } from "./db.js";
 import { CANCELLED_TAG, APPROVED_TAG, CANCELLED_STATUS } from "./externalMirror.js";
 
 const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ANY_CONTROL = /[\u0000-\u001f\u007f]/;
 const CONTROL_EXCEPT_NEWLINE_TAB = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
+const REF = /^[A-Za-z0-9._:-]{1,64}$/;
+const EDITABLE_STATUS = "To Do";
+// What an update may carry, with the name the team reads in the note on the task.
+const UPDATE_FIELDS = {
+  title: "titlu", description: "descriere", links: "linkuri", shop: "magazin", task_type: "tip task",
+  deadline: "termen", priority: "prioritate",
+};
+// The fields that say what the task asks for; these are the ones locked after pickup.
+const CONTENT_FIELDS = ["title", "description", "links", "shop", "task_type"];
+const MAX_TITLE = 200;
+const MAX_DESCRIPTION = 5000;
+const MAX_LINKS = 10;
+const MAX_LINK_LENGTH = 2000;
+const MAX_OPTION = 100;
 const MAX_ATTEMPTS = 20;
 const CANCELLED_TITLE = "[ANULAT] ";
 const MAX_TIMER_RUN_SECONDS = 28800; // same cap the application uses for an abandoned timer
@@ -22,6 +43,27 @@ function isCalendarDate(value) {
   const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
 }
+
+function isHttpUrl(value) {
+  if (typeof value !== "string" || value.length > MAX_LINK_LENGTH) return false;
+  if (WHITESPACE_OR_CONTROL.test(value) || !/^https?:\/\//i.test(value)) return false;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return (url.protocol === "http:" || url.protocol === "https:") && !!url.hostname && !url.username && !url.password;
+}
+
+// A shop or task type; the database already checked it against the source's own list.
+function option(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text.length >= 1 && text.length <= MAX_OPTION && !ANY_CONTROL.test(text) ? text : null;
+}
+
+const sentFields = (change) => Object.keys(UPDATE_FIELDS).filter((field) => change[field] !== undefined);
+const namesOf = (fields) => fields.map((field) => UPDATE_FIELDS[field]).join(", ");
 
 function clean(value, max) {
   return typeof value === "string" ? value.replace(CONTROL_EXCEPT_NEWLINE_TAB, "").trim().slice(0, max) : "";
@@ -71,7 +113,36 @@ export function applyChange({ task, change, source, now }) {
   let movedTo;
 
   if (c.kind === "update") {
-    if (c.deadline === undefined && c.priority === undefined) return { ok: false, reason: "empty_update" };
+    const sent = sentFields(c);
+    if (!sent.length) return { ok: false, reason: "empty_update" };
+    const edited = sent.some((field) => CONTENT_FIELDS.includes(field));
+    // All or nothing: a request that edits the task is refused whole after pickup.
+    if (edited && task.status !== EDITABLE_STATUS) return { ok: false, reason: "task_not_editable" };
+    if (c.title !== undefined) {
+      const title = typeof c.title === "string" ? c.title.trim() : "";
+      if (title.length < 1 || title.length > MAX_TITLE || ANY_CONTROL.test(title)) return { ok: false, reason: "invalid_title" };
+      // Same shape as at creation: the source's prefix, the caller's reference, the title.
+      const ref = task._external && typeof task._external.ref === "string" && REF.test(task._external.ref) ? task._external.ref : null;
+      next.title = String(source.title_prefix || "") + (ref ? "[" + ref + "] " : "") + title;
+    }
+    if (c.description !== undefined) {
+      if (typeof c.description !== "string" || c.description.length > MAX_DESCRIPTION) return { ok: false, reason: "invalid_description" };
+      next.description = c.description.replace(CONTROL_EXCEPT_NEWLINE_TAB, "");
+    }
+    if (c.links !== undefined) {
+      if (!Array.isArray(c.links) || c.links.length > MAX_LINKS || !c.links.every(isHttpUrl)) return { ok: false, reason: "invalid_links" };
+      next.links = c.links.slice();
+    }
+    if (c.shop !== undefined) {
+      const shop = option(c.shop);
+      if (shop === null) return { ok: false, reason: "invalid_shop" };
+      next.shop = shop;
+    }
+    if (c.task_type !== undefined) {
+      const taskType = option(c.task_type);
+      if (taskType === null) return { ok: false, reason: "invalid_task_type" };
+      next.taskType = taskType;
+    }
     if (c.deadline !== undefined) {
       if (!isCalendarDate(c.deadline)) return { ok: false, reason: "invalid_deadline" };
       next.deadline = c.deadline;
@@ -79,6 +150,10 @@ export function applyChange({ task, change, source, now }) {
     if (c.priority !== undefined) {
       if (!PRIORITIES.includes(c.priority)) return { ok: false, reason: "invalid_priority" };
       next.priority = c.priority;
+    }
+    // The assignee may have read the first version already; the note tells them it changed.
+    if (edited) {
+      next.comments = withComment(task, source, "Task modificat de client: " + namesOf(sent) + ".", now);
     }
   } else if (c.kind === "comment") {
     const body = clean(c.text, 2000);
@@ -147,6 +222,7 @@ export async function processPendingChanges({ store, broadcast, now = () => new 
       const at = now();
       const result = applyChange({ task: row.data, change: request.change, source: request, now: at });
       if (!result.ok) {
+        // The reason is stored on the change; the API reads it and answers the caller with it.
         await store.markChangeRejected(request.seq, result.reason);
         summary.rejected++;
         continue;
@@ -187,7 +263,7 @@ export function createChangeStore(pool) {
   return {
     async fetchPendingChanges(limit) {
       const res = await pool.query(
-        `SELECT c.seq, c.task_id, c.source, c.change, s.display_name
+        `SELECT c.seq, c.task_id, c.source, c.change, s.display_name, s.title_prefix
            FROM intake.change_requests c
            JOIN intake.sources s ON s.source = c.source
            JOIN intake.task_requests r ON r.task_id = c.task_id AND r.source = c.source

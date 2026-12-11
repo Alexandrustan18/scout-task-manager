@@ -15,7 +15,7 @@ alter table intake.sources add column if not exists allowed_task_types jsonb   n
 alter table intake.sources add column if not exists expose_comments    boolean not null default false;
 alter table intake.sources add column if not exists webhook_url        text;
 alter table intake.sources add column if not exists webhook_secret     text;
--- Changes (deadline, priority, comment, cancel, approve) a source may ask for in 24 hours.
+-- Changes (edit, deadline, priority, comment, cancel, approve) a source may ask for in 24 hours.
 alter table intake.sources add column if not exists daily_change_limit integer not null default 1000;
 
 create table if not exists intake.task_state (
@@ -386,6 +386,8 @@ declare
   v_src     intake.sources;
   v_task_id text;
   v_seq     bigint;
+  v_field   text;
+  v_status  text;
 begin
   v_src := intake.source_for_key(p_key_sha256);
   if v_src.source is null then
@@ -417,6 +419,25 @@ begin
        where c.source = v_src.source and c.created_at > now() - interval '24 hours') >= v_src.daily_change_limit then
     return jsonb_build_object('result', 'quota_exceeded', 'source', v_src.source, 'retry_after', 3600);
   end if;
+  -- What the task asks for (title, description, links, shop, task type) can be
+  -- replaced only while it waits in "To Do"; after someone picked it up the
+  -- request stays as it was. Deadline and priority alone can change at any time.
+  if p_change->>'kind' = 'update'
+     and p_change ?| array['title', 'description', 'links', 'shop', 'task_type'] then
+    v_field := intake.option_problem(v_src, p_change);
+    if v_field is not null then
+      return jsonb_build_object('result', 'invalid_option', 'source', v_src.source, 'field', v_field);
+    end if;
+    select st.status into v_status from intake.task_state st where st.task_id = v_task_id;
+    if exists (select 1 from intake.change_requests c
+                where c.task_id = v_task_id and c.status = 'pending' and c.change->>'kind' = 'cancel') then
+      v_status := 'Anulat';
+    end if;
+    -- No copy yet means the task was accepted a moment ago and nobody has seen it.
+    if v_status is not null and v_status <> 'To Do' then
+      return jsonb_build_object('result', 'task_not_editable', 'source', v_src.source, 'status', v_status);
+    end if;
+  end if;
   -- A cancelled task cannot be approved and finished work cannot be cancelled.
   -- The copy in task_state can be a few seconds behind, so a cancel that is
   -- still waiting to be applied counts as well.
@@ -446,12 +467,38 @@ begin
 end;
 $$;
 
+-- What happened to a change this key queued. An edit request waits on this, so
+-- the caller hears in the same answer whether the edit was applied.
+create or replace function intake.change_outcome(p_key_sha256 text, p_change_id bigint) returns jsonb
+language plpgsql stable security definer set search_path = pg_catalog, intake
+as $$
+declare
+  v_src intake.sources;
+  v_row jsonb;
+begin
+  v_src := intake.source_for_key(p_key_sha256);
+  if v_src.source is null then
+    return jsonb_build_object('result', 'invalid_key');
+  end if;
+  select jsonb_build_object('result', 'ok', 'status', c.status, 'error', c.error,
+                            -- The status as the application has it now; the read copy can be a moment behind.
+                            'task_status', coalesce(
+                              (select a.data->>'status' from public.app_data a where a.id = 'task_' || c.task_id),
+                              (select st.status from intake.task_state st where st.task_id = c.task_id)))
+    into v_row
+    from intake.change_requests c
+   where c.seq = p_change_id and c.source = v_src.source;
+  return coalesce(v_row, jsonb_build_object('result', 'not_found'));
+end;
+$$;
+
 revoke all on function intake.submit_task(text, jsonb, text, text) from public;
 revoke all on function intake.submit_tasks(text, jsonb, text) from public;
 revoke all on function intake.get_task(text, text) from public;
 revoke all on function intake.list_tasks(text, text, timestamptz, text, integer) from public;
 revoke all on function intake.list_options(text) from public;
 revoke all on function intake.submit_change(text, text, jsonb, text) from public;
+revoke all on function intake.change_outcome(text, bigint) from public;
 
 grant execute on function intake.submit_task(text, jsonb, text, text) to intake_writer;
 grant execute on function intake.submit_tasks(text, jsonb, text) to intake_writer;
@@ -459,3 +506,4 @@ grant execute on function intake.get_task(text, text) to intake_writer;
 grant execute on function intake.list_tasks(text, text, timestamptz, text, integer) to intake_writer;
 grant execute on function intake.list_options(text) to intake_writer;
 grant execute on function intake.submit_change(text, text, jsonb, text) to intake_writer;
+grant execute on function intake.change_outcome(text, bigint) to intake_writer;

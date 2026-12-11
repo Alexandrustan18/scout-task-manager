@@ -28,6 +28,73 @@ test("update: values are checked again here; extra fields in the stored change a
   assert.equal(r.task.assignee, "mara");
 });
 
+const EDIT_SOURCE = { source: "arona", display_name: "Arona", title_prefix: "Arona tasks: " };
+function todo(overrides = {}) {
+  return task(Object.assign({
+    status: "To Do", title: "Arona tasks: [W-2580] Banner", description: "Text vechi", links: ["https://arona.ro/vechi"],
+    shop: "Zafra", taskType: "Banner", _external: { source: "arona", ref: "W-2580" },
+  }, overrides));
+}
+
+test("edit: in To Do the text, links, shop and task type are replaced and the title keeps its prefix and reference", () => {
+  const change = { kind: "update", title: "Banner nou", description: "Text nou", links: ["https://arona.ro/nou"], shop: "Grandia", task_type: "Landing Page" };
+  const r = applyChange({ task: todo(), change, source: EDIT_SOURCE, now: NOW });
+  assert.equal(r.ok, true);
+  assert.equal(r.movedTo, undefined);
+  assert.equal(r.task.title, "Arona tasks: [W-2580] Banner nou");
+  assert.equal(r.task.description, "Text nou");
+  assert.deepEqual(r.task.links, ["https://arona.ro/nou"]);
+  assert.equal(r.task.shop, "Grandia");
+  assert.equal(r.task.taskType, "Landing Page");
+  assert.equal(r.task.status, "To Do");
+  assert.equal(r.task.assignee, "mara");
+  assert.equal(r.task.updatedAt, NOW.toISOString());
+});
+
+test("edit: the team finds a note on the task that names what the client changed", () => {
+  const r = applyChange({ task: todo(), change: { kind: "update", title: "Banner nou", description: "Text nou", priority: "Urgent" }, source: EDIT_SOURCE, now: NOW });
+  assert.equal(r.task.comments.length, 2);
+  assert.equal(r.task.comments[1].userId, "ext:arona");
+  assert.equal(r.task.comments[1].text, "[Arona] Task modificat de client: titlu, descriere, prioritate.");
+  assert.equal(r.task.priority, "Urgent");
+});
+
+test("edit: only the fields that were sent change; a task without a reference keeps just the prefix", () => {
+  const r = applyChange({ task: todo(), change: { kind: "update", description: "" }, source: EDIT_SOURCE, now: NOW });
+  assert.equal(r.task.title, "Arona tasks: [W-2580] Banner");
+  assert.equal(r.task.description, "");
+  assert.deepEqual(r.task.links, ["https://arona.ro/vechi"]);
+  assert.equal(r.task.shop, "Zafra");
+  const plain = applyChange({ task: todo({ title: "Arona tasks: Banner", _external: { source: "arona" } }), change: { kind: "update", title: "Banner nou" }, source: EDIT_SOURCE, now: NOW });
+  assert.equal(plain.task.title, "Arona tasks: Banner nou");
+});
+
+test("edit: refused once the task left To Do, and nothing from that request is applied", () => {
+  for (const status of ["In Progress", "Asteapta Arona", "Review", "Done", "Anulat"]) {
+    const r = applyChange({ task: todo({ status }), change: { kind: "update", title: "Banner nou", deadline: "2027-02-01" }, source: EDIT_SOURCE, now: NOW });
+    assert.deepEqual(r, { ok: false, reason: "task_not_editable" }, status);
+  }
+});
+
+test("edit: deadline and priority still change at any status and add no note", () => {
+  const r = applyChange({ task: todo({ status: "Review" }), change: { kind: "update", deadline: "2027-02-01" }, source: EDIT_SOURCE, now: NOW });
+  assert.equal(r.ok, true);
+  assert.equal(r.task.deadline, "2027-02-01");
+  assert.equal(r.task.comments.length, 1);
+});
+
+test("edit: the new values are checked again here", () => {
+  const bad = (change) => applyChange({ task: todo(), change: Object.assign({ kind: "update" }, change), source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(bad({ title: "  " }), { ok: false, reason: "invalid_title" });
+  assert.deepEqual(bad({ title: "doua\nranduri" }), { ok: false, reason: "invalid_title" });
+  assert.deepEqual(bad({ title: "x".repeat(201) }), { ok: false, reason: "invalid_title" });
+  assert.deepEqual(bad({ description: "x".repeat(5001) }), { ok: false, reason: "invalid_description" });
+  assert.deepEqual(bad({ links: ["javascript:alert(1)"] }), { ok: false, reason: "invalid_links" });
+  assert.deepEqual(bad({ links: "https://arona.ro" }), { ok: false, reason: "invalid_links" });
+  assert.deepEqual(bad({ shop: "" }), { ok: false, reason: "invalid_shop" });
+  assert.deepEqual(bad({ task_type: 7 }), { ok: false, reason: "invalid_task_type" });
+});
+
 test("comment: appended as the source, readable by the team, existing comments kept", () => {
   const r = applyChange({ task: task(), change: { kind: "comment", text: "Va rog rosu" }, source: SOURCE, now: NOW });
   assert.equal(r.task.comments.length, 2);
@@ -149,6 +216,17 @@ test("process: a missing task or an invalid change is rejected and never retried
   await processPendingChanges({ store: bad, broadcast: () => {}, now: () => NOW });
   assert.deepEqual(bad.rejected, [{ seq: 2, reason: "invalid_priority" }]);
   assert.equal(bad.writes.length, 0);
+});
+
+test("process: an edit that arrives after pickup is refused and the task is left exactly as it was", async () => {
+  const store = memoryStore({ changes: [change(1, { kind: "update", title: "Banner nou", description: "Text nou", deadline: "2027-02-01" })] });
+  const events = [];
+  const summary = await processPendingChanges({ store, broadcast: (e) => events.push(e), now: () => NOW });
+  assert.deepEqual(summary, { applied: 0, rejected: 1, failed: 0 });
+  assert.deepEqual(store.rejected, [{ seq: 1, reason: "task_not_editable" }]);
+  assert.deepEqual(store.writes, []);
+  assert.deepEqual(events, []);
+  assert.deepEqual(store.row.data, task());
 });
 
 test("stopTimer: adds the running time, capped at 8 hours, and leaves stopped timers alone", () => {

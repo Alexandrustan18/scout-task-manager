@@ -45,13 +45,32 @@ test("isRef accepts task ids and caller references only", () => {
   for (const bad of ["", "a b", "a/b", "x".repeat(65), "..%2f", null, undefined]) assert.equal(isRef(bad), false, String(bad));
 });
 
-test("update: deadline and priority, at least one, nothing else", () => {
+test("update: deadline and priority; at least one field; fields outside the list are refused", () => {
   assert.deepEqual(validateChangeInput("update", { deadline: "2027-02-01", priority: "Urgent" }).value,
     { kind: "update", deadline: "2027-02-01", priority: "Urgent" });
   assert.deepEqual(validateChangeInput("update", { priority: "Low" }).value, { kind: "update", priority: "Low" });
   assert.deepEqual(fieldsOf(validateChangeInput("update", {})), ["body"]);
   assert.deepEqual(fieldsOf(validateChangeInput("update", { deadline: "maine" })), ["deadline"]);
   assert.deepEqual(fieldsOf(validateChangeInput("update", { priority: "Low", status: "Done", assignee: "admin" })).sort(), ["assignee", "status"]);
+});
+
+test("update: title, description, links, shop and task type follow the rules of a new task", () => {
+  const all = validateChangeInput("update", {
+    title: "  Banner nou  ", description: "Text nou\nrand 2", links: ["https://arona.ro/brief"], shop: " Grandia ", task_type: "Landing Page",
+  });
+  assert.deepEqual(all.value, {
+    kind: "update", title: "Banner nou", description: "Text nou\nrand 2", links: ["https://arona.ro/brief"], shop: "Grandia", task_type: "Landing Page",
+  });
+  assert.deepEqual(validateChangeInput("update", { description: "", links: [] }).value, { kind: "update", description: "", links: [] });
+  assert.deepEqual(validateChangeInput("update", { title: "Doar titlu" }).value, { kind: "update", title: "Doar titlu" });
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { title: "   " })), ["title"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { title: "doua\nranduri" })), ["title"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { title: "x".repeat(201) })), ["title"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { description: "x".repeat(5001) })), ["description"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { links: ["ftp://arona.ro/x"] })), ["links[0]"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { links: "https://arona.ro" })), ["links"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { shop: "", task_type: 7 })).sort(), ["shop", "task_type"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { title: "Ok", external_id: "W-1" })), ["external_id"]);
 });
 
 test("comment: required text of at most 2000 characters", () => {
