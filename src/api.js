@@ -337,7 +337,10 @@ export function openEvents() {
       const data = JSON.parse(ev.data);
       lastEventId = data.eventId || lastEventId;
       if (data.tabId === _tabId) return; // skip our own echo
-      if (data.id) versions[data.id] = data.version;
+      // A task event names its row in `rowId` ("task_<id>"); a blob event has only its key, in `id`.
+      // Versions are kept by row, so the next save of a task changed elsewhere goes out with the right version.
+      const row = data.rowId || data.id;
+      if (row) versions[row] = data.version;
       for (const fn of eventHandlers) try { fn(data); } catch {}
     } catch {}
   };
