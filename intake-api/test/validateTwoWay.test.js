@@ -93,6 +93,18 @@ test("cancel and approve: optional short text, empty body allowed", () => {
   assert.equal(validateChangeInput("cancel", []).ok, false);
 });
 
+test("status: Done is required and is the only value; the comment is optional", () => {
+  assert.deepEqual(validateChangeInput("status", { status: "Done" }).value, { kind: "status", status: "Done", comment: "" });
+  assert.deepEqual(validateChangeInput("status", { status: "Done", comment: " Am verificat, e rezolvat " }).value,
+    { kind: "status", status: "Done", comment: "Am verificat, e rezolvat" });
+  for (const status of [undefined, "", "done", "In Progress", "Review", "To Do", "Anulat", 5, null]) {
+    assert.deepEqual(fieldsOf(validateChangeInput("status", { status })), ["status"], String(status));
+  }
+  assert.deepEqual(fieldsOf(validateChangeInput("status", {})), ["status"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("status", { status: "Done", comment: "x".repeat(2001) })), ["comment"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("status", { status: "Done", assignee: "admin" })), ["assignee"]);
+});
+
 test("list query: optional status, updated_since, cursor and limit", () => {
   assert.deepEqual(validateListQuery(new URLSearchParams("")).value, { status: null, updatedSince: null, cursor: null, limit: 50 });
   const q = validateListQuery(new URLSearchParams("status=In+Progress&updated_since=2026-12-01T00:00:00Z&limit=10&cursor=20261210113028123456_ext0123456789abcdef0123"));

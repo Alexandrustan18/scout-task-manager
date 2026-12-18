@@ -11,7 +11,7 @@ const BATCH_PATH = "/external/v1/tasks/batch";
 const OPTIONS_PATH = "/external/v1/options";
 const HEALTH_PATH = "/external/v1/health";
 // POST /tasks/{ref}/{action}: the action decides the kind of change, never the body.
-const ACTIONS = { comments: "comment", cancel: "cancel", approve: "approve" };
+const ACTIONS = { comments: "comment", cancel: "cancel", approve: "approve", status: "status" };
 const BEARER_KEY = /^Bearer (hat_[A-Za-z0-9]{32,64})$/;
 
 const DEFAULTS = {
@@ -249,8 +249,8 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
   }
 
   // The application applies queued changes every few seconds and may find the
-  // task picked up in the meantime. An edit waits for that verdict, so a refusal
-  // reaches the caller in the answer to its own request. If the verdict is not
+  // task picked up or cancelled in the meantime. An edit and a status change wait
+  // for that verdict, so a refusal reaches the caller in the answer to its own request. If the verdict is not
   // in by the time limit, the answer stays "accepted".
   async function settleEdit(accepted, keySha256) {
     const deadline = Date.now() + cfg.editWaitMs;
@@ -265,6 +265,7 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
       if (status === "done") return Object.assign({}, accepted, { result: "applied" });
       if (status === "rejected") {
         if (found.error === "task_not_editable") return { result: "task_not_editable", source: accepted.source, status: found.task_status };
+        if (found.error === "task_cancelled") return { result: "task_cancelled", source: accepted.source };
         return { result: "change_rejected", source: accepted.source, reason: String(found.error || "") };
       }
       if (status !== "pending" || Date.now() + cfg.editPollMs > deadline) return accepted;
@@ -279,12 +280,13 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
     const checked = validateChangeInput(kind, json.body);
     if (!checked.ok) return invalid(res, checked.errors);
     meta.kind = kind;
-    const isEdit = kind === "update" && EDIT_FIELDS.some((field) => checked.value[field] !== undefined);
+    // An edit and a status change answer with what really happened to the task.
+    const waits = kind === "status" || (kind === "update" && EDIT_FIELDS.some((field) => checked.value[field] !== undefined));
     return forward(
       res, meta, auth,
       async () => {
         const outcome = await submitChange({ keySha256: auth.keySha256, ref, change: checked.value, remoteIp: ip });
-        return isEdit && changeOutcome && outcome && outcome.result === "accepted" ? settleEdit(outcome, auth.keySha256) : outcome;
+        return waits && changeOutcome && outcome && outcome.result === "accepted" ? settleEdit(outcome, auth.keySha256) : outcome;
       },
       {
         accepted: (o) => [202, { id: o.task_id, change_id: o.change_id, status: "accepted" }],

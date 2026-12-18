@@ -15,7 +15,7 @@ alter table intake.sources add column if not exists allowed_task_types jsonb   n
 alter table intake.sources add column if not exists expose_comments    boolean not null default false;
 alter table intake.sources add column if not exists webhook_url        text;
 alter table intake.sources add column if not exists webhook_secret     text;
--- Changes (edit, deadline, priority, comment, cancel, approve) a source may ask for in 24 hours.
+-- Changes (edit, deadline, priority, comment, cancel, approve, close as done) a source may ask for in 24 hours.
 alter table intake.sources add column if not exists daily_change_limit integer not null default 1000;
 
 create table if not exists intake.task_state (
@@ -394,7 +394,11 @@ begin
     return jsonb_build_object('result', 'invalid_key');
   end if;
   if p_change is null or jsonb_typeof(p_change) <> 'object' or octet_length(p_change::text) > 16384
-     or coalesce(p_change->>'kind', '') not in ('update', 'comment', 'cancel', 'approve') then
+     or coalesce(p_change->>'kind', '') not in ('update', 'comment', 'cancel', 'approve', 'status') then
+    return jsonb_build_object('result', 'invalid_payload', 'source', v_src.source);
+  end if;
+  -- The one status a caller sets itself is "Done": it closes its own task.
+  if p_change->>'kind' = 'status' and coalesce(p_change->>'status', '') <> 'Done' then
     return jsonb_build_object('result', 'invalid_payload', 'source', v_src.source);
   end if;
   if p_ref is null or p_ref !~ '^[A-Za-z0-9._:-]{1,64}$' then
@@ -438,18 +442,20 @@ begin
       return jsonb_build_object('result', 'task_not_editable', 'source', v_src.source, 'status', v_status);
     end if;
   end if;
-  -- A cancelled task cannot be approved and finished work cannot be cancelled.
-  -- The copy in task_state can be a few seconds behind, so a cancel that is
-  -- still waiting to be applied counts as well.
-  if p_change->>'kind' = 'approve' and (
+  -- A cancelled task cannot be approved or closed as done, and finished work
+  -- cannot be cancelled. The copy in task_state can be a few seconds behind, so
+  -- a cancel or a close that is still waiting to be applied counts as well.
+  if p_change->>'kind' in ('approve', 'status') and (
        exists (select 1 from intake.task_state st
                 where st.task_id = v_task_id and (st.status = 'Anulat' or st.state->>'cancelled' = 'true'))
        or exists (select 1 from intake.change_requests c
                    where c.task_id = v_task_id and c.status = 'pending' and c.change->>'kind' = 'cancel')) then
     return jsonb_build_object('result', 'task_cancelled', 'source', v_src.source);
   end if;
-  if p_change->>'kind' = 'cancel' and exists (
-       select 1 from intake.task_state st where st.task_id = v_task_id and st.status = 'Done') then
+  if p_change->>'kind' = 'cancel' and (
+       exists (select 1 from intake.task_state st where st.task_id = v_task_id and st.status = 'Done')
+       or exists (select 1 from intake.change_requests c
+                   where c.task_id = v_task_id and c.status = 'pending' and c.change->>'kind' = 'status')) then
     return jsonb_build_object('result', 'task_done', 'source', v_src.source);
   end if;
   -- Every change can add a comment to the task, so one task takes a bounded

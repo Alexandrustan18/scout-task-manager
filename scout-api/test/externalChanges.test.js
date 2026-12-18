@@ -142,6 +142,44 @@ test("approve: marks the delivery as approved and leaves the status to the team"
   assert.equal(r.task.comments[1].text, "[Arona] Livrare aprobata de client. Perfect");
 });
 
+test("status: the client closes its own task from any status the team works in", () => {
+  for (const from of ["To Do", "In Progress", "Review", "Asteapta Arona"]) {
+    const r = applyChange({ task: task({ status: from }), change: { kind: "status", status: "Done", comment: "Am verificat, e rezolvat" }, source: SOURCE, now: NOW });
+    assert.equal(r.ok, true, from);
+    assert.equal(r.movedTo, "Done", from);
+    assert.equal(r.task.status, "Done");
+    assert.equal(r.task.statusAt, NOW.toISOString());
+    assert.equal(r.task.updatedAt, NOW.toISOString());
+    assert.equal(r.task.assignee, "mara");
+    assert.equal(r.task.title, "Arona tasks: Banner");
+    assert.deepEqual(r.task.tags, ["arona-tasks"]);
+    assert.equal(r.task.comments.length, 2);
+    assert.equal(r.task.comments[1].userId, "ext:arona");
+    assert.equal(r.task.comments[1].text, "[Arona] Task inchis de client. Am verificat, e rezolvat");
+  }
+  const bare = applyChange({ task: task(), change: { kind: "status", status: "Done" }, source: SOURCE, now: NOW });
+  assert.equal(bare.task.comments[1].text, "[Arona] Task inchis de client.");
+});
+
+test("status: a task that is already Done is left exactly as it was", () => {
+  const done = task({ status: "Done", statusAt: "2026-12-09T08:00:00.000Z" });
+  const r = applyChange({ task: done, change: { kind: "status", status: "Done", comment: "inca o data" }, source: SOURCE, now: NOW });
+  assert.deepEqual(r, { ok: true, unchanged: true });
+});
+
+test("status: refused on a cancelled task, by status or by marker", () => {
+  const byStatus = applyChange({ task: task({ status: "Anulat" }), change: { kind: "status", status: "Done" }, source: SOURCE, now: NOW });
+  assert.deepEqual(byStatus, { ok: false, reason: "task_cancelled" });
+  const byTag = applyChange({ task: task({ tags: ["arona-tasks", "anulat-client"] }), change: { kind: "status", status: "Done" }, source: SOURCE, now: NOW });
+  assert.deepEqual(byTag, { ok: false, reason: "task_cancelled" });
+});
+
+test("status: Done is the only status a client can set", () => {
+  for (const status of ["In Progress", "Review", "To Do", "Anulat", "done", "", undefined, 5]) {
+    assert.deepEqual(applyChange({ task: task(), change: { kind: "status", status }, source: SOURCE, now: NOW }), { ok: false, reason: "invalid_status" }, String(status));
+  }
+});
+
 test("a deleted task and an unknown kind are refused", () => {
   assert.deepEqual(applyChange({ task: task({ _deleted: true }), change: { kind: "comment", text: "x" }, source: SOURCE, now: NOW }), { ok: false, reason: "task_deleted" });
   assert.deepEqual(applyChange({ task: task(), change: { kind: "delete" }, source: SOURCE, now: NOW }), { ok: false, reason: "unknown_kind" });
@@ -254,6 +292,35 @@ test("process: a cancel stops the task timer and records the status move, like a
   assert.deepEqual(events.map((e) => e.type + ":" + (e.type === "blob_change" ? e.id : e.data.status)), ["task_change:Anulat", "blob_change:timers", "blob_change:statusHistory"]);
   assert.deepEqual(events[1].version, 8);
   assert.deepEqual(store.done, [1]);
+});
+
+test("process: a client Done stops the task timer and records the status move, like a move made in the application", async () => {
+  const id = "ext0123456789abcdef0123";
+  const store = memoryStore({ changes: [change(1, { kind: "status", status: "Done", comment: "rezolvat" })] });
+  store.blobs.timers = { data: { [id]: { running: true, total: 10, startedAt: "2026-12-11T08:59:00.000Z" } }, version: 7 };
+  store.blobs.statusHistory = { data: { [id]: [{ status: "In Progress", at: "2026-12-10T10:00:00.000Z" }] }, version: 3 };
+  const events = [];
+  const summary = await processPendingChanges({ store, broadcast: (e) => events.push(e), now: () => NOW });
+  assert.deepEqual(summary, { applied: 1, rejected: 0, failed: 0 });
+  assert.equal(store.row.data.status, "Done");
+  assert.deepEqual(store.writes, [{ rowId: "task_" + id, updatedBy: "ext:arona", version: 5 }]);
+  assert.deepEqual(store.blobs.timers.data[id], { running: false, total: 70, startedAt: null });
+  assert.deepEqual(store.blobs.statusHistory.data[id][1], { status: "Done", at: NOW.toISOString() });
+  assert.deepEqual(events.map((e) => e.type + ":" + (e.type === "blob_change" ? e.id : e.data.status)), ["task_change:Done", "blob_change:timers", "blob_change:statusHistory"]);
+  assert.deepEqual(store.done, [1]);
+});
+
+test("process: a client Done on a task that is already Done is answered as applied and writes nothing", async () => {
+  const done = task({ status: "Done", updatedAt: "2026-12-09T08:00:00.000Z" });
+  const store = memoryStore({ changes: [change(1, { kind: "status", status: "Done", comment: "inca o data" })], row: { data: done, version: 4 } });
+  const events = [];
+  const summary = await processPendingChanges({ store, broadcast: (e) => events.push(e), now: () => NOW });
+  assert.deepEqual(summary, { applied: 1, rejected: 0, failed: 0 });
+  assert.deepEqual(store.done, [1]);
+  assert.deepEqual(store.writes, []);
+  assert.deepEqual(store.blobWrites, []);
+  assert.deepEqual(events, []);
+  assert.deepEqual(store.row, { data: done, version: 4 }, "the day the task was finished stays the same in the reports");
 });
 
 test("process: a change that does not move the status leaves timers and history alone", async () => {

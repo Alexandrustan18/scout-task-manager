@@ -1,10 +1,11 @@
 // Applies the changes an external source asked for on its own tasks
 // (queue intake.change_requests, filled by the separate intake-api service).
 //
-// Only four kinds exist and each touches a fixed list of fields. The assignee is
-// never changed from outside, and the status only by "cancel", which moves the
-// task to "Anulat" (finished work cannot be cancelled). "approve" marks the task
-// (tag, comment) and the team acts on it in the application as usual.
+// Only five kinds exist and each touches a fixed list of fields. The assignee is
+// never changed from outside. The status changes in two ways: "cancel" moves the
+// task to "Anulat" (finished work cannot be cancelled) and "status" closes it as
+// "Done", from any status the team works in. "approve" marks the task (tag,
+// comment) and the team acts on it in the application as usual.
 //
 // "update" can replace what the task asks for (title, description, links, shop,
 // task type) only while it still waits in "To Do": once someone picked it up,
@@ -21,6 +22,8 @@ const CONTROL_EXCEPT_NEWLINE_TAB = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007
 const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
 const REF = /^[A-Za-z0-9._:-]{1,64}$/;
 const EDITABLE_STATUS = "To Do";
+// The one status a client sets itself: it closes its own task.
+const CLIENT_STATUS = "Done";
 // What an update may carry, with the name the team reads in the note on the task.
 const UPDATE_FIELDS = {
   title: "titlu", description: "descriere", links: "linkuri", shop: "magazin", task_type: "tip task",
@@ -177,6 +180,17 @@ export function applyChange({ task, change, source, now }) {
     const note = clean(c.comment, 2000);
     next.tags = withTag(task, APPROVED_TAG);
     next.comments = withComment(task, source, "Livrare aprobata de client." + (note ? " " + note : ""), now);
+  } else if (c.kind === "status") {
+    if (c.status !== CLIENT_STATUS) return { ok: false, reason: "invalid_status" };
+    const tags = Array.isArray(task.tags) ? task.tags : [];
+    if (task.status === CANCELLED_STATUS || tags.includes(CANCELLED_TAG)) return { ok: false, reason: "task_cancelled" };
+    // Already finished: nothing is written, so the day it was finished stays the same in the reports.
+    if (task.status === CLIENT_STATUS) return { ok: true, unchanged: true };
+    const note = clean(c.comment, 2000);
+    next.status = CLIENT_STATUS;
+    next.statusAt = now.toISOString();
+    movedTo = CLIENT_STATUS;
+    next.comments = withComment(task, source, "Task inchis de client." + (note ? " " + note : ""), now);
   } else {
     return { ok: false, reason: "unknown_kind" };
   }
@@ -225,6 +239,11 @@ export async function processPendingChanges({ store, broadcast, now = () => new 
         // The reason is stored on the change; the API reads it and answers the caller with it.
         await store.markChangeRejected(request.seq, result.reason);
         summary.rejected++;
+        continue;
+      }
+      if (result.unchanged) {
+        await store.markChangeDone(request.seq);
+        summary.applied++;
         continue;
       }
       const by = "ext:" + request.source;

@@ -199,6 +199,45 @@ test("deadline and priority alone, comments, cancel and approve answer at once w
   assert.equal(s.calls.changeOutcome.length, 0);
 });
 
+test("status: the client marks its task Done and gets 200 once the task is moved", async (t) => {
+  let polls = 0;
+  const s = await start(t, { changeOutcome: () => (++polls < 3 ? { result: "ok", status: "pending" } : { result: "ok", status: "done" }) }, FAST);
+  const res = await s.call("POST", "/tasks/W-2580/status", { status: "Done", comment: "Am verificat, e rezolvat" }, { ip: "203.0.113.7" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "applied" });
+  assert.deepEqual(s.calls.submitChange, [{
+    keySha256: KEY_SHA, ref: "W-2580", change: { kind: "status", status: "Done", comment: "Am verificat, e rezolvat" }, remoteIp: "203.0.113.7",
+  }]);
+  assert.equal(polls, 3);
+});
+
+test("status: a cancelled task answers 409 task_cancelled, whether it is seen at once or when the change is applied", async (t) => {
+  const atOnce = await start(t, { submitChange: () => ({ result: "task_cancelled", source: "arona" }) }, FAST);
+  const a = await atOnce.call("POST", "/tasks/W-2580/status", { status: "Done" });
+  assert.equal(a.status, 409);
+  assert.deepEqual(await a.json(), { error: "task_cancelled" });
+  assert.equal(atOnce.calls.changeOutcome.length, 0);
+  const late = await start(t, { changeOutcome: () => ({ result: "ok", status: "rejected", error: "task_cancelled", task_status: "Anulat" }) }, FAST);
+  const b = await late.call("POST", "/tasks/W-2580/status", { status: "Done" });
+  assert.equal(b.status, 409);
+  assert.deepEqual(await b.json(), { error: "task_cancelled" });
+  assert.equal(late.logs.at(-1).result, "task_cancelled");
+});
+
+test("status: a value other than Done answers 422 and nothing is queued; no verdict in time answers 202", async (t) => {
+  const s = await start(t, {}, FAST);
+  const bad = await s.call("POST", "/tasks/W-2580/status", { status: "In Progress" });
+  assert.equal(bad.status, 422);
+  assert.deepEqual((await bad.json()).fields.map((f) => f.field), ["status"]);
+  assert.equal((await s.call("POST", "/tasks/W-2580/status")).status, 422, "the status is required");
+  assert.equal(s.calls.submitChange.length, 0);
+  assert.equal((await s.call("GET", "/tasks/W-2580/status")).headers.get("allow"), "POST");
+  const slow = await start(t, { changeOutcome: () => ({ result: "ok", status: "pending" }) }, { editWaitMs: 30, editPollMs: 5 });
+  const res = await slow.call("POST", "/tasks/W-2580/status", { status: "Done" });
+  assert.equal(res.status, 202);
+  assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "accepted" });
+});
+
 test("edit: a task the team already picked up answers 409 task_not_editable with its status", async (t) => {
   const s = await start(t, { submitChange: () => ({ result: "task_not_editable", status: "In Progress", source: "arona" }) });
   const res = await s.call("PATCH", "/tasks/W-2580", { title: "Banner nou" });

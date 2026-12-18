@@ -191,7 +191,10 @@ const CHANGE_FIELDS = {
   comment: ["text"],
   cancel: ["reason"],
   approve: ["comment"],
+  status: ["status", "comment"],
 };
+// The one status a caller sets itself: it closes its own task.
+const CLIENT_STATUS = "Done";
 
 function optionalText(body, field, max, fail) {
   if (body[field] === undefined) return "";
@@ -243,6 +246,10 @@ export function validateChangeInput(kind, body) {
     } else value.text = text;
   } else if (kind === "cancel") {
     value.reason = optionalText(body, "reason", MAX_REASON, fail);
+  } else if (kind === "status") {
+    if (body.status !== CLIENT_STATUS) fail("status", "required, must be " + CLIENT_STATUS);
+    else value.status = CLIENT_STATUS;
+    value.comment = optionalText(body, "comment", MAX_COMMENT, fail);
   } else {
     value.comment = optionalText(body, "comment", MAX_COMMENT, fail);
   }

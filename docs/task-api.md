@@ -131,7 +131,7 @@ Cand `next_cursor` este `null`, ati primit tot.
 
 ## Modificare
 
-Raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`; modificarea apare in platforma in cateva secunde. Editarea continutului (`title`, `description`, `links`, `shop`, `task_type`) raspunde dupa ce este facuta: `200` cu `"status": "applied"`.
+Raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`; modificarea apare in platforma in cateva secunde. Editarea continutului (`title`, `description`, `links`, `shop`, `task_type`) si inchiderea ca `Done` raspund dupa ce sunt facute: `200` cu `"status": "applied"`.
 
 | Cerere | Corp | Efect |
 |---|---|---|
@@ -139,6 +139,7 @@ Raspund `202` cu `{"id": "...", "change_id": 7, "status": "accepted"}`; modifica
 | `POST /tasks/W-2580/comments` | `{"text": "..."}`, maxim 2.000 caractere | adauga un comentariu |
 | `POST /tasks/W-2580/cancel` | `{"reason": "..."}`, optional, maxim 500 caractere | muta taskul in statusul `Anulat` |
 | `POST /tasks/W-2580/approve` | `{"comment": "..."}`, optional | marcheaza livrarea ca aprobata |
+| `POST /tasks/W-2580/status` | `{"status": "Done", "comment": "..."}`; `comment` optional, maxim 2.000 caractere | muta taskul in statusul `Done` |
 
 Campuri pentru `PATCH`; trimiteti doar ce se schimba, restul raman neatinse:
 
@@ -161,8 +162,11 @@ curl -X PATCH https://34-62-56-73.nip.io/external/v1/tasks/W-2580 \
 - Anularea schimba statusul in `Anulat`, deci primiti si notificarea de status; la citire `cancelled` este `true`
 - Anularea sterge o aprobare data anterior
 - Un task `Done` se anuleaza doar din platforma: `cancel` raspunde `409` cu `{"error": "task_done"}`
-- Un task anulat se aproba doar dupa redeschidere: `approve` raspunde `409` cu `{"error": "task_cancelled"}`
+- Un task anulat se aproba sau se inchide doar dupa redeschidere: `approve` si `status` raspund `409` cu `{"error": "task_cancelled"}`
 - Aprobarea se vede la citire in `approved`
+- Inchiderea ca `Done` se face din `To Do`, `In Progress`, `Asteapta Arona` sau `Review` si raspunde in 1-3 secunde cu `200` si `"status": "applied"`; primiti si notificarea de status
+- Echipa vede pe task ca a fost inchis de dvs., impreuna cu textul din `comment`
+- Pe un task deja `Done`, inchiderea raspunde tot `200` si taskul ramane cum era
 
 ## Notificari (webhook)
 
@@ -244,8 +248,8 @@ Folositi cheia de test, pe aceleasi adrese. Taskurile ajung intr-un cont de prob
 | `404` | taskul nu exista la cheia voastra | verificati `id` sau `external_id` |
 | `409` `task_change_limit` | taskul a ajuns la 500 de modificari | scrieti-ne pentru acest task |
 | `409` `task_not_editable` | editare pe un task care nu mai este in `To Do` | trimiteti un comentariu |
-| `409` `change_rejected` | editare pe un task sters din platforma | scrieti-ne |
-| `409` `task_cancelled` | aprobare pe un task anulat | scrieti-ne sa il redeschidem |
+| `409` `change_rejected` | editare sau inchidere pe un task sters din platforma | scrieti-ne |
+| `409` `task_cancelled` | aprobare sau inchidere pe un task anulat | scrieti-ne sa il redeschidem |
 | `409` `task_done` | anulare pe un task `Done` | scrieti-ne |
 | `413` | corp peste 16 KB (256 KB la batch) | scurtati cererea |
 | `415` | `Content-Type` gresit | folositi `application/json` |
