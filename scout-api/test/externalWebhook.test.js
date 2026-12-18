@@ -127,3 +127,19 @@ test("the message carries the task as the read route returns it, or null when th
   assert.equal(sent[1].task, null);
   assert.equal(Object.keys(sent[0]).pop(), "task", "added after the fields the receiver already knows");
 });
+
+test("a ticked point is sent as its own kind of message, with the point and the task", async () => {
+  const subtask = { id: "p1", text: "Covorase", done: true, shop: "Ofertele zilei", sku: ["HA-0097"], cpa_max: 45, target: null, target_unit: null };
+  const store = memoryStore([event({ id: 12, kind: "subtask", from_status: "", to_status: "In Progress", detail: { subtask } })]);
+  const sent = [];
+  const summary = await deliverPendingEvents({ store, resolve, now: () => NOW, send: async (req) => { sent.push(req); return { status: 200 }; } });
+  assert.deepEqual(summary, { delivered: 1, failed: 0 });
+  assert.deepEqual(JSON.parse(sent[0].body), {
+    event: "task.subtask_changed", event_id: 12, id: "ext0123456789abcdef0123", external_id: "W-2580",
+    status: "In Progress", at: "2026-12-11T08:59:00.000Z", subtask,
+    task: STATE,
+  });
+  const sentAt = String(Math.floor(NOW.getTime() / 1000));
+  assert.equal(sent[0].headers["X-HeyAds-Signature"], signBody("s3cret", sentAt, sent[0].body));
+  assert.deepEqual(store.delivered, [12]);
+});

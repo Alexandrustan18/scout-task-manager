@@ -6,7 +6,7 @@
 --
 --   intake.task_state       what an external source may read about its own tasks.
 --                           Written only by scout-api, from a fixed list of fields.
---   intake.task_events      status changes of those tasks (work times, webhook outbox).
+--   intake.task_events      status changes of those tasks and ticked points (work times, webhook outbox).
 --   intake.change_requests  changes asked by the source; scout-api applies them.
 
 alter table intake.sources add column if not exists display_name       text    not null default '';
@@ -15,8 +15,11 @@ alter table intake.sources add column if not exists allowed_task_types jsonb   n
 alter table intake.sources add column if not exists expose_comments    boolean not null default false;
 alter table intake.sources add column if not exists webhook_url        text;
 alter table intake.sources add column if not exists webhook_secret     text;
--- Changes (edit, deadline, priority, comment, cancel, approve, close as done) a source may ask for in 24 hours.
+-- Changes (edit, deadline, priority, comment, cancel, approve, close, reopen, close a point) a source may ask for in 24 hours.
 alter table intake.sources add column if not exists daily_change_limit integer not null default 1000;
+-- Whether the source is also told when one point of a task is ticked or unticked
+-- (webhook message "task.subtask_changed"). Off until its receiver expects that message.
+alter table intake.sources add column if not exists subtask_events     boolean not null default false;
 
 create table if not exists intake.task_state (
   task_id      text primary key,
@@ -42,6 +45,10 @@ create table if not exists intake.task_events (
   next_attempt_at  timestamptz not null default now(),
   last_error       text
 );
+-- 'status': the task moved from from_status to to_status. 'subtask': one point was
+-- ticked or unticked; to_status is the task's status then and detail holds the point.
+alter table intake.task_events add column if not exists kind   text not null default 'status';
+alter table intake.task_events add column if not exists detail jsonb;
 create index if not exists task_events_undelivered on intake.task_events (next_attempt_at) where delivered_at is null;
 create index if not exists task_events_task on intake.task_events (task_id, id);
 
@@ -97,6 +104,16 @@ as $$
          and not intake.allowed_values(p_src.allowed_shops, 'shops') @> to_jsonb(p_payload->>'shop') then 'shop'
     when coalesce(p_payload->>'task_type', '') <> ''
          and not intake.allowed_values(p_src.allowed_task_types, 'taskTypes') @> to_jsonb(p_payload->>'task_type') then 'task_type'
+    else (
+      -- A point of the task may name its own shop, from the same list.
+      select 'subtasks[' || (s.ord - 1) || '].shop'
+        from jsonb_array_elements(case when jsonb_typeof(p_payload->'subtasks') = 'array'
+                                       then p_payload->'subtasks' else '[]'::jsonb end) with ordinality as s(value, ord)
+       where jsonb_typeof(s.value) = 'object'
+         and coalesce(s.value->>'shop', '') <> ''
+         and not intake.allowed_values(p_src.allowed_shops, 'shops') @> to_jsonb(s.value->>'shop')
+       order by s.ord
+       limit 1)
   end
 $$;
 revoke all on function intake.option_problem(intake.sources, jsonb) from public;
@@ -394,11 +411,20 @@ begin
     return jsonb_build_object('result', 'invalid_key');
   end if;
   if p_change is null or jsonb_typeof(p_change) <> 'object' or octet_length(p_change::text) > 16384
-     or coalesce(p_change->>'kind', '') not in ('update', 'comment', 'cancel', 'approve', 'status') then
+     or coalesce(p_change->>'kind', '') not in ('update', 'comment', 'cancel', 'approve', 'status', 'subtask') then
     return jsonb_build_object('result', 'invalid_payload', 'source', v_src.source);
   end if;
-  -- The one status a caller sets itself is "Done": it closes its own task.
-  if p_change->>'kind' = 'status' and coalesce(p_change->>'status', '') <> 'Done' then
+  -- The statuses a caller sets itself: "Done" closes its own task and
+  -- "In Progress" reopens a closed one, with the reason in the comment.
+  if p_change->>'kind' = 'status' and (
+       coalesce(p_change->>'status', '') not in ('Done', 'In Progress')
+       or (p_change->>'status' = 'In Progress' and btrim(coalesce(p_change->>'comment', '')) = '')) then
+    return jsonb_build_object('result', 'invalid_payload', 'source', v_src.source);
+  end if;
+  -- Closing one point of the task, named by its id.
+  if p_change->>'kind' = 'subtask' and (
+       coalesce(p_change->>'subtask_id', '') !~ '^[A-Za-z0-9_-]{1,40}$'
+       or p_change->'done' is distinct from 'true'::jsonb) then
     return jsonb_build_object('result', 'invalid_payload', 'source', v_src.source);
   end if;
   if p_ref is null or p_ref !~ '^[A-Za-z0-9._:-]{1,64}$' then
@@ -423,11 +449,11 @@ begin
        where c.source = v_src.source and c.created_at > now() - interval '24 hours') >= v_src.daily_change_limit then
     return jsonb_build_object('result', 'quota_exceeded', 'source', v_src.source, 'retry_after', 3600);
   end if;
-  -- What the task asks for (title, description, links, shop, task type) can be
+  -- What the task asks for (title, description, links, shop, task type, subtasks) can be
   -- replaced only while it waits in "To Do"; after someone picked it up the
   -- request stays as it was. Deadline and priority alone can change at any time.
   if p_change->>'kind' = 'update'
-     and p_change ?| array['title', 'description', 'links', 'shop', 'task_type'] then
+     and p_change ?| array['title', 'description', 'links', 'shop', 'task_type', 'subtasks'] then
     v_field := intake.option_problem(v_src, p_change);
     if v_field is not null then
       return jsonb_build_object('result', 'invalid_option', 'source', v_src.source, 'field', v_field);
@@ -442,10 +468,11 @@ begin
       return jsonb_build_object('result', 'task_not_editable', 'source', v_src.source, 'status', v_status);
     end if;
   end if;
-  -- A cancelled task cannot be approved or closed as done, and finished work
-  -- cannot be cancelled. The copy in task_state can be a few seconds behind, so
-  -- a cancel or a close that is still waiting to be applied counts as well.
-  if p_change->>'kind' in ('approve', 'status') and (
+  -- A cancelled task cannot be approved, closed, reopened or have a point
+  -- closed, and finished work cannot be cancelled. The copy in task_state can be
+  -- a few seconds behind, so a cancel or a close that is still waiting to be
+  -- applied counts as well.
+  if p_change->>'kind' in ('approve', 'status', 'subtask') and (
        exists (select 1 from intake.task_state st
                 where st.task_id = v_task_id and (st.status = 'Anulat' or st.state->>'cancelled' = 'true'))
        or exists (select 1 from intake.change_requests c
@@ -455,7 +482,8 @@ begin
   if p_change->>'kind' = 'cancel' and (
        exists (select 1 from intake.task_state st where st.task_id = v_task_id and st.status = 'Done')
        or exists (select 1 from intake.change_requests c
-                   where c.task_id = v_task_id and c.status = 'pending' and c.change->>'kind' = 'status')) then
+                   where c.task_id = v_task_id and c.status = 'pending'
+                     and c.change->>'kind' = 'status' and c.change->>'status' = 'Done')) then
     return jsonb_build_object('result', 'task_done', 'source', v_src.source);
   end if;
   -- Every change can add a comment to the task, so one task takes a bounded

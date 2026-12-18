@@ -10,7 +10,7 @@ function task(overrides = {}) {
     id: RECORD.task_id, title: "Arona tasks: [W-2580] Banner", description: "Detalii interne", assignee: "mara", status: "To Do",
     priority: "High", deadline: "2027-01-15", shop: "Grandia", taskType: "Landing Page", links: ["https://example.com/brief"],
     comments: [], tags: ["arona-tasks"], createdAt: "2026-12-10T10:00:00.000Z", updatedAt: "2026-12-10T10:00:00.000Z",
-    createdBy: "ext:arona", _pipelineNext: "dana", subtasks: [{ id: "s1", text: "intern" }],
+    createdBy: "ext:arona", _pipelineNext: "dana", subtasks: [{ id: "s1", text: "Poza 1", done: true, doneBy: "mara" }, { id: "s2", text: "Poza 2" }],
   }, overrides);
 }
 
@@ -19,7 +19,13 @@ test("state holds a fixed list of fields and nothing internal", () => {
   assert.deepEqual(state, {
     id: RECORD.task_id, external_id: "W-2580", title: "Arona tasks: [W-2580] Banner", status: "To Do", assignee: "Mara P.",
     deadline: "2027-01-15", priority: "High", shop: "Grandia", task_type: "Landing Page", links: ["https://example.com/brief"],
-    comments: [], cancelled: false, approved: false, deleted: false,
+    comments: [],
+    subtasks: [
+      { id: "s1", text: "Poza 1", done: true, shop: null, sku: [], cpa_max: null, target: null, target_unit: null },
+      { id: "s2", text: "Poza 2", done: false, shop: null, sku: [], cpa_max: null, target: null, target_unit: null },
+    ],
+    delivered_links: ["https://example.com/brief"],
+    cancelled: false, approved: false, deleted: false,
     created_at: "2026-12-10T10:00:00.000Z", updated_at: "2026-12-10T10:00:00.000Z", picked_up_at: null, finished_at: null,
   });
   const text = JSON.stringify(state);
@@ -133,4 +139,75 @@ test("createMirror: reacts only to task changes, one at a time, and never throws
   await mirror.idle();
   assert.equal(errors.length, 1);
   assert.match(errors[0], /db down/);
+});
+
+test("subtasks: text and tick only; odd entries are left out", () => {
+  const odd = task({ subtasks: [{ id: "a", text: "Bun", done: 1 }, null, "text", { id: "b" }, { id: "c", text: "   " }, { id: "d", text: "x".repeat(600), done: false }] });
+  const state = buildTaskState({ task: odd, record: RECORD, teamNames: {}, previous: null, now: NOW });
+  assert.deepEqual(state.subtasks.map((s) => [s.id, s.text.length, s.done]), [["a", 3, true], ["d", 500, false]]);
+  assert.deepEqual(buildTaskState({ task: task({ subtasks: "nu e lista" }), record: RECORD, teamNames: {}, previous: null, now: NOW }).subtasks, []);
+  assert.deepEqual(buildTaskState({ task: task({ subtasks: undefined }), record: RECORD, teamNames: {}, previous: null, now: NOW }).subtasks, []);
+});
+
+test("subtasks: a point sent with fields reads back its own text and each field apart", () => {
+  const points = [
+    { id: "p1", text: "Covorase [Ofertele zilei | SKU HA-0097 | CPA max 45 lei | obiectiv 20 bucati pe zi]", done: true, doneBy: "ext:arona",
+      _ext: { text: "Covorase", shop: "Ofertele zilei", sku: ["HA-0097"], cpa_max: 45, target: 20, target_unit: "bucati pe zi" } },
+    { id: "p2", text: "Lampa [CPA max 60.5 lei]", done: false, _ext: { text: "Lampa", cpa_max: 60.5, shop: { x: 1 }, sku: "nu e lista", target: "20" } },
+  ];
+  const state = buildTaskState({ task: task({ subtasks: points }), record: RECORD, teamNames: {}, previous: null, now: NOW });
+  assert.deepEqual(state.subtasks, [
+    { id: "p1", text: "Covorase", done: true, shop: "Ofertele zilei", sku: ["HA-0097"], cpa_max: 45, target: 20, target_unit: "bucati pe zi" },
+    { id: "p2", text: "Lampa", done: false, shop: null, sku: [], cpa_max: 60.5, target: null, target_unit: null },
+  ]);
+  assert.equal(JSON.stringify(state).includes("ext:arona"), false);
+});
+
+test("delivered links are the task's links that the client did not send itself", () => {
+  const links = ["https://example.com/brief", "https://drive.example/creative.mp4", "javascript:alert(1)", "https://drive.example/raport.pdf"];
+  const own = buildTaskState({ task: task({ links, _external: { source: "arona", links: ["https://example.com/brief"] } }), record: RECORD, teamNames: {}, previous: null, now: NOW });
+  assert.deepEqual(own.links, ["https://example.com/brief", "https://drive.example/creative.mp4", "https://drive.example/raport.pdf"]);
+  assert.deepEqual(own.delivered_links, ["https://drive.example/creative.mp4", "https://drive.example/raport.pdf"]);
+  // A task created before the client's links were remembered: the links of the first request stand in.
+  const older = buildTaskState({ task: task({ links }), record: Object.assign({}, RECORD, { sent_links: ["https://example.com/brief", "https://drive.example/raport.pdf"] }), teamNames: {}, previous: null, now: NOW });
+  assert.deepEqual(older.delivered_links, ["https://drive.example/creative.mp4"]);
+  const none = buildTaskState({ task: task({ links: [], _external: { source: "arona", links: [] } }), record: RECORD, teamNames: {}, previous: null, now: NOW });
+  assert.deepEqual(none.delivered_links, []);
+});
+
+const P = (id, done) => ({ id, text: "Punct " + id, done });
+const prevWith = (subtasks, status = "To Do") => ({ row_version: 1, state: { status, picked_up_at: null, finished_at: null, subtasks } });
+
+test("mirror: a ticked or unticked point is recorded as its own event when the source asked for them", async () => {
+  const record = Object.assign({}, RECORD, { subtask_events: true });
+  const store = memoryStore({ record, previous: prevWith([{ id: "a", text: "Punct a", done: false }, { id: "b", text: "Punct b", done: true }, { id: "c", text: "Punct c", done: false }]) });
+  await mirrorTask(store, { taskId: RECORD.task_id, data: task({ subtasks: [P("a", true), P("b", false), P("c", false), P("d", true)] }), version: 2, now: NOW });
+  assert.equal(store.saved[0].event, null);
+  assert.deepEqual(store.saved[0].subtaskEvents, [
+    { status: "To Do", at: NOW.toISOString(), subtask: { id: "a", text: "Punct a", done: true, shop: null, sku: [], cpa_max: null, target: null, target_unit: null } },
+    { status: "To Do", at: NOW.toISOString(), subtask: { id: "b", text: "Punct b", done: false, shop: null, sku: [], cpa_max: null, target: null, target_unit: null } },
+  ], "the new point d and the unchanged point c produce nothing");
+});
+
+test("mirror: no point events for a source that did not ask, on the first copy, or over a copy made before points were read", async () => {
+  const data = task({ subtasks: [P("a", true)] });
+  const off = memoryStore({ previous: prevWith([{ id: "a", text: "Punct a", done: false }]) });
+  await mirrorTask(off, { taskId: RECORD.task_id, data, version: 2, now: NOW });
+  assert.deepEqual(off.saved[0].subtaskEvents, []);
+  const record = Object.assign({}, RECORD, { subtask_events: true });
+  const first = memoryStore({ record });
+  await mirrorTask(first, { taskId: RECORD.task_id, data, version: 1, now: NOW });
+  assert.deepEqual(first.saved[0].subtaskEvents, []);
+  const older = memoryStore({ record, previous: { row_version: 1, state: { status: "To Do", picked_up_at: null, finished_at: null } } });
+  await mirrorTask(older, { taskId: RECORD.task_id, data, version: 2, now: NOW });
+  assert.deepEqual(older.saved[0].subtaskEvents, []);
+});
+
+test("mirror: a status change and a ticked point in the same save are both recorded", async () => {
+  const record = Object.assign({}, RECORD, { subtask_events: true });
+  const store = memoryStore({ record, previous: prevWith([{ id: "a", text: "Punct a", done: false }]) });
+  await mirrorTask(store, { taskId: RECORD.task_id, data: task({ status: "Done", subtasks: [P("a", true)] }), version: 2, now: NOW });
+  assert.deepEqual(store.saved[0].event, { from: "To Do", to: "Done", at: NOW.toISOString() });
+  assert.equal(store.saved[0].subtaskEvents.length, 1);
+  assert.equal(store.saved[0].subtaskEvents[0].status, "Done");
 });

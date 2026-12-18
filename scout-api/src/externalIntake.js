@@ -8,6 +8,7 @@ import { upsertWithVersion } from "./db.js";
 import { createMirror, createMirrorStore } from "./externalMirror.js";
 import { processPendingChanges, createChangeStore } from "./externalChanges.js";
 import { deliverPendingEvents, createWebhookStore } from "./externalWebhook.js";
+import { buildSubtasks } from "./externalSubtasks.js";
 
 const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 const TASK_ID = /^ext[0-9a-f]{20}$/;
@@ -69,6 +70,8 @@ export function buildExternalTask({ request, now }) {
   }
 
   const links = Array.isArray(p.links) ? p.links.filter(isHttpUrl).slice(0, MAX_LINKS) : [];
+  const subtasks = p.subtasks === undefined || p.subtasks === null ? [] : buildSubtasks(p.subtasks, [], now);
+  if (subtasks === null) return { ok: false, reason: "invalid_subtasks" };
   const nowIso = now.toISOString();
   const source = String(request.source);
   // The caller's own reference (for example W-2580), shown to the team in the title.
@@ -91,7 +94,7 @@ export function buildExternalTask({ request, now }) {
       productName: "",
       deadline: isCalendarDate(p.deadline) ? p.deadline : todayInRomania(now),
       links,
-      subtasks: [],
+      subtasks,
       comments: [],
       dependsOn: [],
       campaignItems: [],
@@ -102,7 +105,8 @@ export function buildExternalTask({ request, now }) {
       createdBy: "ext:" + source,
       createdAt: nowIso,
       updatedAt: nowIso,
-      _external: ref ? { source, ref } : { source },
+      // `links` are the ones the client sent itself; what the team adds later is the delivery.
+      _external: ref ? { source, ref, links } : { source, links },
     },
   };
 }

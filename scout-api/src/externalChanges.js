@@ -1,19 +1,21 @@
 // Applies the changes an external source asked for on its own tasks
 // (queue intake.change_requests, filled by the separate intake-api service).
 //
-// Only five kinds exist and each touches a fixed list of fields. The assignee is
-// never changed from outside. The status changes in two ways: "cancel" moves the
-// task to "Anulat" (finished work cannot be cancelled) and "status" closes it as
-// "Done", from any status the team works in. "approve" marks the task (tag,
-// comment) and the team acts on it in the application as usual.
+// Only six kinds exist and each touches a fixed list of fields. The assignee is
+// never changed from outside. The status changes in three ways: "cancel" moves
+// the task to "Anulat" (finished work cannot be cancelled), "status" closes it
+// as "Done" from any status the team works in, or reopens a "Done" task as
+// "In Progress". "approve" marks the task (tag, comment) and the team acts on
+// it in the application as usual. "subtask" ticks one point of the task.
 //
 // "update" can replace what the task asks for (title, description, links, shop,
-// task type) only while it still waits in "To Do": once someone picked it up,
+// task type, subtasks) only while it still waits in "To Do": once someone picked it up,
 // the request they are working on stays as it was and the client adds a comment
 // instead. Deadline and priority can change at any time.
 
 import { upsertWithVersion } from "./db.js";
 import { CANCELLED_TAG, APPROVED_TAG, CANCELLED_STATUS } from "./externalMirror.js";
+import { buildSubtasks } from "./externalSubtasks.js";
 
 const PRIORITIES = ["Low", "Normal", "High", "Urgent"];
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -22,15 +24,17 @@ const CONTROL_EXCEPT_NEWLINE_TAB = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007
 const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
 const REF = /^[A-Za-z0-9._:-]{1,64}$/;
 const EDITABLE_STATUS = "To Do";
-// The one status a client sets itself: it closes its own task.
+// The statuses a client sets itself: it closes its own task, or reopens it.
 const CLIENT_STATUS = "Done";
+const REOPEN_STATUS = "In Progress";
 // What an update may carry, with the name the team reads in the note on the task.
 const UPDATE_FIELDS = {
   title: "titlu", description: "descriere", links: "linkuri", shop: "magazin", task_type: "tip task",
+  subtasks: "subtaskuri",
   deadline: "termen", priority: "prioritate",
 };
 // The fields that say what the task asks for; these are the ones locked after pickup.
-const CONTENT_FIELDS = ["title", "description", "links", "shop", "task_type"];
+const CONTENT_FIELDS = ["title", "description", "links", "shop", "task_type", "subtasks"];
 const MAX_TITLE = 200;
 const MAX_DESCRIPTION = 5000;
 const MAX_LINKS = 10;
@@ -134,7 +138,16 @@ export function applyChange({ task, change, source, now }) {
     }
     if (c.links !== undefined) {
       if (!Array.isArray(c.links) || c.links.length > MAX_LINKS || !c.links.every(isHttpUrl)) return { ok: false, reason: "invalid_links" };
-      next.links = c.links.slice();
+      // The client replaces its own links. Links the team added are the delivery:
+      // they stay on the task and stay the team's, even when the client sends them back.
+      const current = Array.isArray(task.links) ? task.links : [];
+      // A task made before the client's links were remembered: the links of its first request say which were the client's.
+      const known = task._external && Array.isArray(task._external.links) ? task._external.links
+        : Array.isArray(source.sent_links) ? source.sent_links : current;
+      const delivered = current.filter((link) => !known.includes(link));
+      const own = c.links.filter((link) => !delivered.includes(link));
+      next.links = own.concat(delivered);
+      next._external = Object.assign({}, task._external, { links: own });
     }
     if (c.shop !== undefined) {
       const shop = option(c.shop);
@@ -145,6 +158,11 @@ export function applyChange({ task, change, source, now }) {
       const taskType = option(c.task_type);
       if (taskType === null) return { ok: false, reason: "invalid_task_type" };
       next.taskType = taskType;
+    }
+    if (c.subtasks !== undefined) {
+      const subtasks = buildSubtasks(c.subtasks, task.subtasks, now);
+      if (subtasks === null) return { ok: false, reason: "invalid_subtasks" };
+      next.subtasks = subtasks;
     }
     if (c.deadline !== undefined) {
       if (!isCalendarDate(c.deadline)) return { ok: false, reason: "invalid_deadline" };
@@ -181,16 +199,38 @@ export function applyChange({ task, change, source, now }) {
     next.tags = withTag(task, APPROVED_TAG);
     next.comments = withComment(task, source, "Livrare aprobata de client." + (note ? " " + note : ""), now);
   } else if (c.kind === "status") {
-    if (c.status !== CLIENT_STATUS) return { ok: false, reason: "invalid_status" };
+    if (c.status !== CLIENT_STATUS && c.status !== REOPEN_STATUS) return { ok: false, reason: "invalid_status" };
     const tags = Array.isArray(task.tags) ? task.tags : [];
     if (task.status === CANCELLED_STATUS || tags.includes(CANCELLED_TAG)) return { ok: false, reason: "task_cancelled" };
-    // Already finished: nothing is written, so the day it was finished stays the same in the reports.
-    if (task.status === CLIENT_STATUS) return { ok: true, unchanged: true };
+    // Already there: nothing is written, so the day it was finished stays the same in the reports.
+    if (task.status === c.status) return { ok: true, unchanged: true };
     const note = clean(c.comment, 2000);
-    next.status = CLIENT_STATUS;
+    if (c.status === REOPEN_STATUS) {
+      // Only finished work is reopened, and the team is told why.
+      if (task.status !== CLIENT_STATUS) return { ok: false, reason: "task_not_done" };
+      if (!note) return { ok: false, reason: "invalid_comment" };
+      next.tags = tags.filter((tag) => tag !== APPROVED_TAG);
+      next.comments = withComment(task, source, "Task redeschis de client. " + note, now);
+    } else {
+      next.comments = withComment(task, source, "Task inchis de client." + (note ? " " + note : ""), now);
+    }
+    next.status = c.status;
     next.statusAt = now.toISOString();
-    movedTo = CLIENT_STATUS;
-    next.comments = withComment(task, source, "Task inchis de client." + (note ? " " + note : ""), now);
+    movedTo = c.status;
+  } else if (c.kind === "subtask") {
+    const tags = Array.isArray(task.tags) ? task.tags : [];
+    if (task.status === CANCELLED_STATUS || tags.includes(CANCELLED_TAG)) return { ok: false, reason: "task_cancelled" };
+    if (c.done !== true) return { ok: false, reason: "invalid_subtask" };
+    const points = Array.isArray(task.subtasks) ? task.subtasks : [];
+    const at = typeof c.subtask_id === "string" && c.subtask_id
+      ? points.findIndex((s) => s && typeof s === "object" && s.id === c.subtask_id)
+      : -1;
+    if (at === -1) return { ok: false, reason: "subtask_not_found" };
+    if (points[at].done === true) return { ok: true, unchanged: true };
+    next.subtasks = points.map((s, i) => (i === at ? Object.assign({}, s, { done: true, doneBy: "ext:" + source.source, doneAt: now.toISOString() }) : s));
+    // Like a tick in the application: the task's own time stays, so a finished
+    // task keeps the day it was finished in the reports.
+    return { ok: true, task: next };
   } else {
     return { ok: false, reason: "unknown_kind" };
   }
@@ -282,7 +322,8 @@ export function createChangeStore(pool) {
   return {
     async fetchPendingChanges(limit) {
       const res = await pool.query(
-        `SELECT c.seq, c.task_id, c.source, c.change, s.display_name, s.title_prefix
+        `SELECT c.seq, c.task_id, c.source, c.change, s.display_name, s.title_prefix,
+                CASE WHEN jsonb_typeof(r.payload->'links') = 'array' THEN r.payload->'links' ELSE '[]'::jsonb END AS sent_links
            FROM intake.change_requests c
            JOIN intake.sources s ON s.source = c.source
            JOIN intake.task_requests r ON r.task_id = c.task_id AND r.source = c.source

@@ -21,6 +21,19 @@ test("without them the task value is unchanged and the reference is null", () =>
   assert.deepEqual(Object.keys(r.value), ["title", "description", "links", "deadline", "priority"]);
 });
 
+test("a task may carry subtasks: a list of short one-line texts", () => {
+  const r = validateTaskInput({ title: "27 de produse", subtasks: ["Set 4 covorase - OZ", "  Fata de masa - RB  "] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.value.subtasks, ["Set 4 covorase - OZ", "Fata de masa - RB"]);
+  assert.deepEqual(validateTaskInput({ title: "x", subtasks: [] }).value.subtasks, []);
+  assert.equal(validateTaskInput({ title: "x", subtasks: Array.from({ length: 50 }, (_, i) => "punct " + i) }).ok, true);
+  assert.deepEqual(fieldsOf(validateTaskInput({ title: "x", subtasks: "un text" })), ["subtasks"]);
+  assert.deepEqual(fieldsOf(validateTaskInput({ title: "x", subtasks: Array.from({ length: 51 }, () => "p") })), ["subtasks"]);
+  assert.deepEqual(fieldsOf(validateTaskInput({ title: "x", subtasks: ["ok", "", 5, "x".repeat(201), "doua\nranduri", "bun"] })),
+    ["subtasks[1]", "subtasks[2]", "subtasks[3]", "subtasks[4]"]);
+  assert.deepEqual(fieldsOf(validateBatchInput({ tasks: [{ title: "a" }, { title: "b", subtasks: [""] }] })), ["tasks[1].subtasks[0]"]);
+});
+
 test("rejects a malformed reference, shop or task type", () => {
   for (const external_id of ["", "are spatii", "x".repeat(65), 5, "a/b", "ă"]) {
     assert.deepEqual(fieldsOf(validateTaskInput({ title: "x", external_id })), ["external_id"], String(external_id));
@@ -73,6 +86,13 @@ test("update: title, description, links, shop and task type follow the rules of 
   assert.deepEqual(fieldsOf(validateChangeInput("update", { title: "Ok", external_id: "W-1" })), ["external_id"]);
 });
 
+test("update: subtasks follow the rules of a new task; an empty list clears them", () => {
+  assert.deepEqual(validateChangeInput("update", { subtasks: [" Poza 1 ", "Poza 2"] }).value, { kind: "update", subtasks: ["Poza 1", "Poza 2"] });
+  assert.deepEqual(validateChangeInput("update", { subtasks: [] }).value, { kind: "update", subtasks: [] });
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { subtasks: ["ok", ""] })), ["subtasks[1]"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("update", { subtasks: "text" })), ["subtasks"]);
+});
+
 test("comment: required text of at most 2000 characters", () => {
   assert.deepEqual(validateChangeInput("comment", { text: "  Va rog varianta rosie.\nMultumesc " }).value,
     { kind: "comment", text: "Va rog varianta rosie.\nMultumesc" });
@@ -93,16 +113,64 @@ test("cancel and approve: optional short text, empty body allowed", () => {
   assert.equal(validateChangeInput("cancel", []).ok, false);
 });
 
-test("status: Done is required and is the only value; the comment is optional", () => {
+test("status: Done closes the task and the comment is optional", () => {
   assert.deepEqual(validateChangeInput("status", { status: "Done" }).value, { kind: "status", status: "Done", comment: "" });
   assert.deepEqual(validateChangeInput("status", { status: "Done", comment: " Am verificat, e rezolvat " }).value,
     { kind: "status", status: "Done", comment: "Am verificat, e rezolvat" });
-  for (const status of [undefined, "", "done", "In Progress", "Review", "To Do", "Anulat", 5, null]) {
+  for (const status of [undefined, "", "done", "in progress", "Review", "To Do", "Asteapta Arona", "Anulat", 5, null]) {
     assert.deepEqual(fieldsOf(validateChangeInput("status", { status })), ["status"], String(status));
   }
   assert.deepEqual(fieldsOf(validateChangeInput("status", {})), ["status"]);
   assert.deepEqual(fieldsOf(validateChangeInput("status", { status: "Done", comment: "x".repeat(2001) })), ["comment"]);
   assert.deepEqual(fieldsOf(validateChangeInput("status", { status: "Done", assignee: "admin" })), ["assignee"]);
+});
+
+test("status: In Progress reopens the task and the comment is required", () => {
+  assert.deepEqual(validateChangeInput("status", { status: "In Progress", comment: " Reclama nu ruleaza " }).value,
+    { kind: "status", status: "In Progress", comment: "Reclama nu ruleaza" });
+  for (const comment of [undefined, "", "   ", 5, "x".repeat(2001)]) {
+    assert.deepEqual(fieldsOf(validateChangeInput("status", { status: "In Progress", comment })), ["comment"], String(comment).slice(0, 10));
+  }
+});
+
+test("subtask: closing a point takes no fields", () => {
+  assert.deepEqual(validateChangeInput("subtask", {}).value, { kind: "subtask", done: true });
+  assert.deepEqual(fieldsOf(validateChangeInput("subtask", { done: false })), ["done"]);
+  assert.deepEqual(fieldsOf(validateChangeInput("subtask", { text: "alt text" })), ["text"]);
+  assert.equal(validateChangeInput("subtask", []).ok, false);
+});
+
+test("a point may be a text or an object with its shop, SKUs, CPA limit and target", () => {
+  const r = validateTaskInput({ title: "27 de produse", subtasks: [
+    " Simplu ",
+    { text: " Covorase ", shop: " Ofertele zilei ", sku: [" HA-0097 ", "HA-1177"], cpa_max: 45, target: 20, target_unit: " bucati pe zi " },
+    { text: "Lampa", sku: "HA-0592", cpa_max: 60.5 },
+    { text: "Doar text" },
+  ] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.value.subtasks, [
+    "Simplu",
+    { text: "Covorase", shop: "Ofertele zilei", sku: ["HA-0097", "HA-1177"], cpa_max: 45, target: 20, target_unit: "bucati pe zi" },
+    { text: "Lampa", sku: ["HA-0592"], cpa_max: 60.5 },
+    { text: "Doar text" },
+  ]);
+  assert.deepEqual(validateChangeInput("update", { subtasks: [{ text: "Lampa", shop: "Zafra" }] }).value, { kind: "update", subtasks: [{ text: "Lampa", shop: "Zafra" }] });
+});
+
+test("a point with a field that breaks the rules is named by its position and field", () => {
+  const cases = [
+    [{ shop: "Zafra" }, "subtasks[0].text"], [{ text: "" }, "subtasks[0].text"], [{ text: "ok", shop: "" }, "subtasks[0].shop"], [{ text: "ok", shop: 5 }, "subtasks[0].shop"],
+    [{ text: "ok", sku: [] }, "subtasks[0].sku"], [{ text: "ok", sku: ["doua\nranduri"] }, "subtasks[0].sku"], [{ text: "ok", sku: ["x".repeat(65)] }, "subtasks[0].sku"],
+    [{ text: "ok", sku: Array.from({ length: 21 }, (_, i) => "S" + i) }, "subtasks[0].sku"], [{ text: "ok", sku: 7 }, "subtasks[0].sku"],
+    [{ text: "ok", cpa_max: 0 }, "subtasks[0].cpa_max"], [{ text: "ok", cpa_max: "45" }, "subtasks[0].cpa_max"], [{ text: "ok", cpa_max: 1000001 }, "subtasks[0].cpa_max"],
+    [{ text: "ok", target: 0 }, "subtasks[0].target"], [{ text: "ok", target: "20" }, "subtasks[0].target"],
+    [{ text: "ok", target_unit: "bucati" }, "subtasks[0].target_unit"], [{ text: "ok", target: 5, target_unit: "" }, "subtasks[0].target_unit"],
+    [{ text: "ok", altceva: 1 }, "subtasks[0].altceva"], [null, "subtasks[0]"], [5, "subtasks[0]"], [["x"], "subtasks[0]"],
+  ];
+  for (const [point, field] of cases) {
+    assert.deepEqual(fieldsOf(validateTaskInput({ title: "x", subtasks: [point] })), [field], JSON.stringify(point).slice(0, 50));
+  }
+  assert.deepEqual(fieldsOf(validateTaskInput({ title: "x", subtasks: ["bun", { text: "ok", shop: "", cpa_max: -1 }] })), ["subtasks[1].shop", "subtasks[1].cpa_max"]);
 });
 
 test("list query: optional status, updated_since, cursor and limit", () => {

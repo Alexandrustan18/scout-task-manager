@@ -2,13 +2,16 @@
 //
 // The intake-api service cannot read app_data. Instead, every time a task that
 // came from an external source changes, a copy of a fixed list of its fields is
-// written to intake.task_state, and a status change is recorded in
-// intake.task_events (work times, webhook). Nothing that is not listed in
+// written to intake.task_state, and a status change or a ticked point is recorded
+// in intake.task_events (work times, webhook). Nothing that is not listed in
 // buildTaskState ever leaves the application.
 
 const TASK_ID = /^ext[0-9a-f]{20}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+import { readSubtask } from "./externalSubtasks.js";
+
 const MAX_COMMENTS = 200;
+const MAX_SUBTASKS = 200;
 export const CANCELLED_TAG = "anulat-client";
 export const APPROVED_TAG = "aprobat-client";
 // The status of a task that will not be worked on any more (cancelled by the
@@ -54,6 +57,20 @@ export function buildTaskState({ task, record, teamNames, previous, now }) {
     });
   }
 
+  // The points of the task, in the order the team sees them.
+  const subtasks = [];
+  for (const s of Array.isArray(task.subtasks) ? task.subtasks.slice(0, MAX_SUBTASKS) : []) {
+    const point = readSubtask(s);
+    if (point) subtasks.push(point);
+  }
+
+  // What the team delivered: the links on the task that the client did not send
+  // itself. A task made before the client's links were remembered on it falls
+  // back to the links of its first request.
+  const links = (Array.isArray(task.links) ? task.links : []).filter(isHttpUrl).slice(0, 50);
+  const own = task._external && Array.isArray(task._external.links) ? task._external.links
+    : Array.isArray(record.sent_links) ? record.sent_links : [];
+
   return {
     id: record.task_id,
     external_id: record.external_id || null,
@@ -64,8 +81,10 @@ export function buildTaskState({ task, record, teamNames, previous, now }) {
     priority: text(task.priority, 20),
     shop: text(task.shop, 100),
     task_type: text(task.taskType, 100),
-    links: (Array.isArray(task.links) ? task.links : []).filter(isHttpUrl).slice(0, 50),
+    links,
     comments,
+    subtasks,
+    delivered_links: links.filter((link) => !own.includes(link)),
     cancelled: tags.includes(CANCELLED_TAG) || status === CANCELLED_STATUS,
     approved: tags.includes(APPROVED_TAG),
     deleted: task._deleted === true,
@@ -88,6 +107,17 @@ export async function mirrorTask(store, { taskId, data, version, now }) {
   const prevState = previous ? previous.state : null;
   const state = buildTaskState({ task: data, record, teamNames: await store.teamNames(), previous: prevState, now });
   const changed = prevState && prevState.status !== state.status;
+  // A point ticked or unticked since the last copy. Points that are new, or
+  // gone, are the client's own edit of the list and say nothing about work done.
+  const subtaskEvents = [];
+  if (record.subtask_events && prevState && Array.isArray(prevState.subtasks)) {
+    const before = new Map(prevState.subtasks.filter((s) => s && s.id).map((s) => [s.id, !!s.done]));
+    for (const point of state.subtasks) {
+      if (point.id && before.has(point.id) && before.get(point.id) !== point.done) {
+        subtaskEvents.push({ status: state.status, at: now.toISOString(), subtask: point });
+      }
+    }
+  }
   await store.saveState({
     taskId,
     source: record.source,
@@ -95,6 +125,7 @@ export async function mirrorTask(store, { taskId, data, version, now }) {
     state,
     rowVersion: Number(version),
     event: changed ? { from: prevState.status || "", to: state.status, at: now.toISOString() } : null,
+    subtaskEvents,
   });
   return "saved";
 }
@@ -130,7 +161,8 @@ export function createMirrorStore(pool) {
   return {
     async getRecord(taskId) {
       const res = await pool.query(
-        `SELECT r.task_id, r.source, r.client_ref AS external_id, s.display_name, s.expose_comments,
+        `SELECT r.task_id, r.source, r.client_ref AS external_id, s.display_name, s.expose_comments, s.subtask_events,
+                CASE WHEN jsonb_typeof(r.payload->'links') = 'array' THEN r.payload->'links' ELSE '[]'::jsonb END AS sent_links,
                 st.row_version, st.state
            FROM intake.task_requests r
            JOIN intake.sources s ON s.source = r.source
@@ -151,7 +183,7 @@ export function createMirrorStore(pool) {
       );
       return (res.rows[0] && res.rows[0].names) || {};
     },
-    async saveState({ taskId, source, externalId, state, rowVersion, event }) {
+    async saveState({ taskId, source, externalId, state, rowVersion, event, subtaskEvents = [] }) {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
@@ -168,6 +200,13 @@ export function createMirrorStore(pool) {
           await client.query(
             `INSERT INTO intake.task_events (task_id, source, from_status, to_status, at) VALUES ($1, $2, $3, $4, $5)`,
             [taskId, source, event.from, event.to, event.at]
+          );
+        }
+        for (const e of subtaskEvents) {
+          await client.query(
+            `INSERT INTO intake.task_events (task_id, source, kind, from_status, to_status, at, detail)
+             VALUES ($1, $2, 'subtask', '', $3, $4, $5::jsonb)`,
+            [taskId, source, e.status, e.at, JSON.stringify({ subtask: e.subtask })]
           );
         }
         await client.query("COMMIT");

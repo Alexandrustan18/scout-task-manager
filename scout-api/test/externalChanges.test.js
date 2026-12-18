@@ -95,6 +95,29 @@ test("edit: the new values are checked again here", () => {
   assert.deepEqual(bad({ task_type: 7 }), { ok: false, reason: "invalid_task_type" });
 });
 
+test("edit: a new list of subtasks replaces the old one and keeps the tick of every point whose text stays", () => {
+  const before = todo({ subtasks: [{ id: "a1", text: "Poza 1", done: true }, { id: "a2", text: "Poza 2", done: false }, { id: "a3", text: "Poza 3", done: true }] });
+  const r = applyChange({ task: before, change: { kind: "update", subtasks: ["Poza 3", "Poza 4", " Poza 1 "] }, source: EDIT_SOURCE, now: NOW });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.task.subtasks.map((s) => [s.text, s.done]), [["Poza 3", true], ["Poza 4", false], ["Poza 1", true]]);
+  assert.equal(r.task.subtasks[0].id, "a3");
+  assert.equal(r.task.subtasks[2].id, "a1");
+  assert.equal(new Set(r.task.subtasks.map((s) => s.id)).size, 3);
+  assert.equal(r.task.comments[1].text, "[Arona] Task modificat de client: subtaskuri.");
+  const twice = applyChange({ task: todo({ subtasks: [{ id: "a1", text: "La fel", done: true }] }), change: { kind: "update", subtasks: ["La fel", "La fel"] }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(twice.task.subtasks.map((s) => s.done), [true, false], "one old point is matched once");
+  const cleared = applyChange({ task: before, change: { kind: "update", subtasks: [] }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(cleared.task.subtasks, []);
+});
+
+test("edit: subtasks are locked after pickup like the rest of the request, and checked again here", () => {
+  const picked = applyChange({ task: todo({ status: "In Progress" }), change: { kind: "update", subtasks: ["Poza 1"] }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(picked, { ok: false, reason: "task_not_editable" });
+  for (const subtasks of ["text", [5], [""], ["x".repeat(201)], ["doua\nranduri"], Array.from({ length: 51 }, () => "p")]) {
+    assert.deepEqual(applyChange({ task: todo(), change: { kind: "update", subtasks }, source: EDIT_SOURCE, now: NOW }), { ok: false, reason: "invalid_subtasks" });
+  }
+});
+
 test("comment: appended as the source, readable by the team, existing comments kept", () => {
   const r = applyChange({ task: task(), change: { kind: "comment", text: "Va rog rosu" }, source: SOURCE, now: NOW });
   assert.equal(r.task.comments.length, 2);
@@ -174,10 +197,117 @@ test("status: refused on a cancelled task, by status or by marker", () => {
   assert.deepEqual(byTag, { ok: false, reason: "task_cancelled" });
 });
 
-test("status: Done is the only status a client can set", () => {
-  for (const status of ["In Progress", "Review", "To Do", "Anulat", "done", "", undefined, 5]) {
+test("status: Done and In Progress are the only statuses a client can set", () => {
+  for (const status of ["Review", "To Do", "Anulat", "Asteapta Arona", "done", "", undefined, 5]) {
     assert.deepEqual(applyChange({ task: task(), change: { kind: "status", status }, source: SOURCE, now: NOW }), { ok: false, reason: "invalid_status" }, String(status));
   }
+});
+
+test("reopen: a Done task goes back to In Progress with the client's reason, and an approval is withdrawn", () => {
+  const done = task({ status: "Done", statusAt: "2026-12-09T08:00:00.000Z", tags: ["arona-tasks", "aprobat-client"] });
+  const r = applyChange({ task: done, change: { kind: "status", status: "In Progress", comment: "Reclama nu ruleaza" }, source: SOURCE, now: NOW });
+  assert.equal(r.ok, true);
+  assert.equal(r.movedTo, "In Progress");
+  assert.equal(r.task.status, "In Progress");
+  assert.equal(r.task.statusAt, NOW.toISOString());
+  assert.equal(r.task.updatedAt, NOW.toISOString());
+  assert.equal(r.task.assignee, "mara");
+  assert.deepEqual(r.task.tags, ["arona-tasks"]);
+  assert.equal(r.task.comments.length, 2);
+  assert.equal(r.task.comments[1].userId, "ext:arona");
+  assert.equal(r.task.comments[1].text, "[Arona] Task redeschis de client. Reclama nu ruleaza");
+});
+
+test("reopen: only a Done task can be reopened, and the reason is required", () => {
+  for (const status of ["To Do", "Review", "Asteapta Arona"]) {
+    assert.deepEqual(applyChange({ task: task({ status }), change: { kind: "status", status: "In Progress", comment: "x" }, source: SOURCE, now: NOW }),
+      { ok: false, reason: "task_not_done" }, status);
+  }
+  for (const comment of [undefined, "", "   ", 5]) {
+    assert.deepEqual(applyChange({ task: task({ status: "Done" }), change: { kind: "status", status: "In Progress", comment }, source: SOURCE, now: NOW }),
+      { ok: false, reason: "invalid_comment" }, String(comment));
+  }
+  assert.deepEqual(applyChange({ task: task({ status: "In Progress" }), change: { kind: "status", status: "In Progress", comment: "x" }, source: SOURCE, now: NOW }),
+    { ok: true, unchanged: true }, "already in work: nothing is written");
+  assert.deepEqual(applyChange({ task: task({ status: "Anulat" }), change: { kind: "status", status: "In Progress", comment: "x" }, source: SOURCE, now: NOW }),
+    { ok: false, reason: "task_cancelled" });
+});
+
+const POINTS = [
+  { id: "p1", text: "Set 4 covorase [Ofertele zilei | CPA max 45 lei]", done: false, _ext: { text: "Set 4 covorase", shop: "Ofertele zilei", cpa_max: 45 } },
+  { id: "p2", text: "Fata de masa", done: true },
+];
+
+test("subtask: the client closes one point; the task's own times, comments and status stay as they were", () => {
+  for (const status of ["To Do", "In Progress", "Review", "Asteapta Arona", "Done"]) {
+    const before = task({ status, subtasks: POINTS });
+    const r = applyChange({ task: before, change: { kind: "subtask", subtask_id: "p1", done: true }, source: SOURCE, now: NOW });
+    assert.equal(r.ok, true, status);
+    assert.equal(r.movedTo, undefined);
+    assert.deepEqual(r.task.subtasks[0], Object.assign({}, POINTS[0], { done: true, doneBy: "ext:arona", doneAt: NOW.toISOString() }));
+    assert.deepEqual(r.task.subtasks[1], POINTS[1]);
+    assert.deepEqual(Object.assign({}, r.task, { subtasks: null }), Object.assign({}, before, { subtasks: null }), "nothing else changes: " + status);
+  }
+});
+
+test("subtask: a point that is already closed is left as it was; an unknown point and a cancelled task are refused", () => {
+  assert.deepEqual(applyChange({ task: task({ subtasks: POINTS }), change: { kind: "subtask", subtask_id: "p2", done: true }, source: SOURCE, now: NOW }), { ok: true, unchanged: true });
+  for (const subtask_id of ["p9", "", undefined, 5]) {
+    assert.deepEqual(applyChange({ task: task({ subtasks: POINTS }), change: { kind: "subtask", subtask_id, done: true }, source: SOURCE, now: NOW }),
+      { ok: false, reason: "subtask_not_found" }, String(subtask_id));
+  }
+  assert.deepEqual(applyChange({ task: task(), change: { kind: "subtask", subtask_id: "p1", done: true }, source: SOURCE, now: NOW }), { ok: false, reason: "subtask_not_found" });
+  assert.deepEqual(applyChange({ task: task({ status: "Anulat", subtasks: POINTS }), change: { kind: "subtask", subtask_id: "p1", done: true }, source: SOURCE, now: NOW }),
+    { ok: false, reason: "task_cancelled" });
+  assert.deepEqual(applyChange({ task: task({ subtasks: POINTS }), change: { kind: "subtask", subtask_id: "p1", done: false }, source: SOURCE, now: NOW }),
+    { ok: false, reason: "invalid_subtask" }, "closing is the only move");
+});
+
+test("edit: points with fields are rebuilt; a point keeps its tick while its text and shop stay the same", () => {
+  const before = todo({ subtasks: [
+    { id: "a1", text: "Covorase [Ofertele zilei | CPA max 45 lei]", done: true, doneBy: "mara", _ext: { text: "Covorase", shop: "Ofertele zilei", cpa_max: 45 } },
+    { id: "a2", text: "Covorase [MagDeal]", done: false, _ext: { text: "Covorase", shop: "MagDeal" } },
+    { id: "a3", text: "Lampa", done: true },
+  ] });
+  const r = applyChange({ task: before, change: { kind: "update", subtasks: [
+    { text: "Covorase", shop: "MagDeal", cpa_max: 50 },
+    { text: "Covorase", shop: "Ofertele zilei", cpa_max: 39 },
+    { text: "Lampa", shop: "Zafra" },
+    "Lampa",
+  ] }, source: EDIT_SOURCE, now: NOW });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.task.subtasks.map((s) => [s.id, s.text, s.done]), [
+    ["a2", "Covorase [MagDeal | CPA max 50 lei]", false],
+    ["a1", "Covorase [Ofertele zilei | CPA max 39 lei]", true],
+    [r.task.subtasks[2].id, "Lampa [Zafra]", false],
+    ["a3", "Lampa", true],
+  ]);
+  assert.equal(r.task.subtasks[1].doneBy, "mara", "who ticked it stays on the point");
+  assert.deepEqual(r.task.subtasks[1]._ext, { text: "Covorase", shop: "Ofertele zilei", cpa_max: 39 });
+  assert.equal(r.task.subtasks[3]._ext, undefined);
+  assert.equal(new Set(r.task.subtasks.map((s) => s.id)).size, 4);
+});
+
+test("edit: links sent by the client replace only the client's own; links the team added stay on the task", () => {
+  const before = todo({ links: ["https://arona.ro/vechi", "https://drive.example/livrare"], _external: { source: "arona", ref: "W-2580", links: ["https://arona.ro/vechi"] } });
+  const r = applyChange({ task: before, change: { kind: "update", links: ["https://arona.ro/nou"] }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(r.task.links, ["https://arona.ro/nou", "https://drive.example/livrare"]);
+  assert.deepEqual(r.task._external, { source: "arona", ref: "W-2580", links: ["https://arona.ro/nou"] });
+  const same = applyChange({ task: r.task, change: { kind: "update", links: ["https://arona.ro/nou", "https://drive.example/livrare"] }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(same.task.links, ["https://arona.ro/nou", "https://drive.example/livrare"], "a link in both lists is kept once");
+  assert.deepEqual(same.task._external.links, ["https://arona.ro/nou"], "a team link sent back by the client stays the team's");
+  const cleared = applyChange({ task: r.task, change: { kind: "update", links: [] }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(cleared.task.links, ["https://drive.example/livrare"]);
+  const legacy = todo({ links: ["https://arona.ro/vechi"], _external: { source: "arona", ref: "W-2580" } });
+  assert.deepEqual(applyChange({ task: legacy, change: { kind: "update", links: ["https://arona.ro/nou"] }, source: EDIT_SOURCE, now: NOW }).task.links,
+    ["https://arona.ro/nou"], "a task made before the client's links were remembered: all its links count as the client's");
+  const older = todo({ links: ["https://arona.ro/vechi", "https://drive.example/livrare"], _external: { source: "arona", ref: "W-2580" } });
+  const withSent = Object.assign({}, EDIT_SOURCE, { sent_links: ["https://arona.ro/vechi"] });
+  const o = applyChange({ task: older, change: { kind: "update", links: ["https://arona.ro/nou"] }, source: withSent, now: NOW });
+  assert.deepEqual(o.task.links, ["https://arona.ro/nou", "https://drive.example/livrare"], "the links of the first request say which ones were the client's");
+  assert.deepEqual(o.task._external.links, ["https://arona.ro/nou"]);
+  const other = applyChange({ task: before, change: { kind: "update", description: "x" }, source: EDIT_SOURCE, now: NOW });
+  assert.deepEqual(other.task._external, before._external, "an edit without links leaves them alone");
 });
 
 test("a deleted task and an unknown kind are refused", () => {
@@ -338,4 +468,34 @@ test("process: a failure while stopping the timer does not undo or repeat the ca
   assert.deepEqual(summary, { applied: 1, rejected: 0, failed: 0 });
   assert.deepEqual(store.done, [1]);
   assert.equal(logged.length, 1);
+});
+
+test("process: a reopened task is announced, added to the status history, and its timer is left stopped", async () => {
+  const id = "ext0123456789abcdef0123";
+  const store = memoryStore({ changes: [change(1, { kind: "status", status: "In Progress", comment: "Mai e de lucru" })], row: { data: task({ status: "Done" }), version: 4 } });
+  store.blobs.timers = { data: { [id]: { running: false, total: 600, startedAt: null } }, version: 2 };
+  store.blobs.statusHistory = { data: { [id]: [{ status: "Done", at: "2026-12-10T10:00:00.000Z" }] }, version: 3 };
+  const events = [];
+  const summary = await processPendingChanges({ store, broadcast: (e) => events.push(e), now: () => NOW });
+  assert.deepEqual(summary, { applied: 1, rejected: 0, failed: 0 });
+  assert.equal(store.row.data.status, "In Progress");
+  assert.deepEqual(store.blobs.timers.data[id], { running: false, total: 600, startedAt: null });
+  assert.deepEqual(store.blobs.statusHistory.data[id].map((h) => h.status), ["Done", "In Progress"]);
+  assert.deepEqual(events.map((e) => e.type + ":" + e.id), ["task_change:" + id, "blob_change:statusHistory"]);
+});
+
+test("process: closing a point saves the task once and touches neither the timer nor the status history", async () => {
+  const id = "ext0123456789abcdef0123";
+  const store = memoryStore({ changes: [change(1, { kind: "subtask", subtask_id: "p1", done: true }), change(2, { kind: "subtask", subtask_id: "p1", done: true })],
+    row: { data: task({ subtasks: POINTS }), version: 4 } });
+  store.blobs.timers = { data: { [id]: { running: true, total: 10, startedAt: "2026-12-11T08:59:00.000Z" } }, version: 2 };
+  const events = [];
+  const summary = await processPendingChanges({ store, broadcast: (e) => events.push(e), now: () => NOW });
+  assert.deepEqual(summary, { applied: 2, rejected: 0, failed: 0 });
+  assert.equal(store.row.version, 5, "the second, repeated close writes nothing");
+  assert.equal(store.row.data.subtasks[0].done, true);
+  assert.equal(store.row.data.updatedAt, "2026-12-10T10:00:00.000Z");
+  assert.deepEqual(store.blobWrites, []);
+  assert.equal(events.length, 1);
+  assert.deepEqual(store.done, [1, 2]);
 });

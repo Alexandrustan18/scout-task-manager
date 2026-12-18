@@ -27,7 +27,9 @@ const DEFAULTS = {
 
 // The fields of an update that say what the task asks for. They may change only
 // while the task waits in "To Do", so the caller is told what really happened.
-const EDIT_FIELDS = ["title", "description", "links", "shop", "task_type"];
+const EDIT_FIELDS = ["title", "description", "links", "shop", "task_type", "subtasks"];
+// The id of one point of a task, as the read route returns it.
+const SUBTASK_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function defaultLog(entry) {
@@ -162,6 +164,8 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
         return send(res, 409, { error: "task_done" });
       case "task_not_editable":
         return send(res, 409, { error: "task_not_editable", status: String(outcome.status || "") });
+      case "task_not_done":
+        return send(res, 409, { error: "task_not_done", status: String(outcome.status || "") });
       case "batch_too_large":
         return send(res, 422, { error: "batch_too_large", max: outcome.max });
       case "invalid_option":
@@ -266,6 +270,8 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
       if (status === "rejected") {
         if (found.error === "task_not_editable") return { result: "task_not_editable", source: accepted.source, status: found.task_status };
         if (found.error === "task_cancelled") return { result: "task_cancelled", source: accepted.source };
+        if (found.error === "task_not_done") return { result: "task_not_done", source: accepted.source, status: found.task_status };
+        if (found.error === "subtask_not_found") return { result: "not_found", source: accepted.source };
         return { result: "change_rejected", source: accepted.source, reason: String(found.error || "") };
       }
       if (status !== "pending" || Date.now() + cfg.editPollMs > deadline) return accepted;
@@ -273,19 +279,21 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
     }
   }
 
-  async function handleChange(req, res, ip, meta, ref, kind) {
+  // `extra` holds what the address itself says about the change (which point).
+  async function handleChange(req, res, ip, meta, ref, kind, extra) {
     const auth = authorize(req, res, ip);
     const json = auth && await readJson(req, res, cfg.maxBodyBytes, { allowEmpty: true });
     if (!json) return;
     const checked = validateChangeInput(kind, json.body);
     if (!checked.ok) return invalid(res, checked.errors);
     meta.kind = kind;
-    // An edit and a status change answer with what really happened to the task.
-    const waits = kind === "status" || (kind === "update" && EDIT_FIELDS.some((field) => checked.value[field] !== undefined));
+    const change = extra ? Object.assign({}, checked.value, extra) : checked.value;
+    // An edit, a status change and a closed point answer with what really happened to the task.
+    const waits = kind === "status" || kind === "subtask" || (kind === "update" && EDIT_FIELDS.some((field) => checked.value[field] !== undefined));
     return forward(
       res, meta, auth,
       async () => {
-        const outcome = await submitChange({ keySha256: auth.keySha256, ref, change: checked.value, remoteIp: ip });
+        const outcome = await submitChange({ keySha256: auth.keySha256, ref, change, remoteIp: ip });
         return waits && changeOutcome && outcome && outcome.result === "accepted" ? settleEdit(outcome, auth.keySha256) : outcome;
       },
       {
@@ -328,11 +336,16 @@ export function createApp({ submit, submitBatch, getTask, listTasks, listOptions
       return notAllowed("GET");
     }
 
-    // /tasks/{ref} and /tasks/{ref}/{action}. The reference is matched as sent:
-    // anything that needs URL decoding is not a valid reference.
+    // /tasks/{ref}, /tasks/{ref}/{action} and /tasks/{ref}/subtasks/{id}/done. The
+    // reference is matched as sent: anything that needs URL decoding is not a valid reference.
     if (!rawPath.startsWith(TASKS_PATH + "/")) return send(res, 404, { error: "not_found" });
     const parts = rawPath.slice(TASKS_PATH.length + 1).split("/");
-    if (parts.length > 2 || !isRef(parts[0])) return send(res, 404, { error: "not_found" });
+    if (!isRef(parts[0])) return send(res, 404, { error: "not_found" });
+    if (parts.length === 4 && parts[1] === "subtasks" && SUBTASK_ID.test(parts[2]) && parts[3] === "done") {
+      if (req.method === "POST") return handleChange(req, res, ip, meta, parts[0], "subtask", { subtask_id: parts[2] });
+      return notAllowed("POST");
+    }
+    if (parts.length > 2) return send(res, 404, { error: "not_found" });
     if (parts.length === 1) {
       if (req.method === "GET") return handleGet(req, res, ip, meta, parts[0]);
       if (req.method === "PATCH") return handleChange(req, res, ip, meta, parts[0], "update");

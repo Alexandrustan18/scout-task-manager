@@ -74,7 +74,7 @@ test("builds a complete task owned by the configured assignee", () => {
     createdBy: "ext:arona",
     createdAt: "2026-12-10T21:30:00.000Z",
     updatedAt: "2026-12-10T21:30:00.000Z",
-    _external: { source: "arona" },
+    _external: { source: "arona", links: ["https://example.com/brief"] },
   });
 });
 
@@ -217,10 +217,10 @@ test("the caller's reference is shown in the title and kept on the task", () => 
   const r = buildExternalTask({ request: request({ client_ref: "W-2580" }), now: NOW });
   assert.equal(r.ok, true);
   assert.equal(r.task.title, "Arona tasks: [W-2580] Banner nou");
-  assert.deepEqual(r.task._external, { source: "arona", ref: "W-2580" });
+  assert.deepEqual(r.task._external, { source: "arona", ref: "W-2580", links: ["https://example.com/brief"] });
   const plain = buildExternalTask({ request: request(), now: NOW });
   assert.equal(plain.task.title, "Arona tasks: Banner nou");
-  assert.deepEqual(plain.task._external, { source: "arona" });
+  assert.deepEqual(plain.task._external, { source: "arona", links: ["https://example.com/brief"] });
   const odd = buildExternalTask({ request: request({ client_ref: "are spatii si <script>" }), now: NOW });
   assert.equal(odd.task.title, "Arona tasks: Banner nou", "a malformed reference is not used");
 });
@@ -233,4 +233,70 @@ test("shop and task type are copied onto the task when they are plain short text
   const bad = buildExternalTask({ request: request({ payload: Object.assign({}, request().payload, { shop: { $ne: 1 }, task_type: "x".repeat(101) }) }), now: NOW });
   assert.equal(bad.task.shop, "");
   assert.equal(bad.task.taskType, "");
+});
+
+test("subtasks: each text sent becomes an unticked point on the task, in the order sent", () => {
+  const payload = Object.assign({}, request().payload, { subtasks: ["Set 4 covorase - OZ", "  Fata de masa - RB  "] });
+  const r = buildExternalTask({ request: request({ payload }), now: NOW });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.task.subtasks.map((s) => [s.text, s.done]), [["Set 4 covorase - OZ", false], ["Fata de masa - RB", false]]);
+  const ids = r.task.subtasks.map((s) => s.id);
+  assert.equal(ids.every((id) => typeof id === "string" && id.length > 0), true);
+  assert.equal(new Set(ids).size, 2, "every point has its own id");
+  assert.deepEqual(r.task.subtasks.map((s) => Object.keys(s).sort()), [["done", "id", "text"], ["done", "id", "text"]]);
+});
+
+test("subtasks: a list that breaks the rules refuses the task", () => {
+  const bad = [
+    "un text", { a: 1 }, ["ok", 5], ["ok", ""], ["ok", "   "], ["x".repeat(201)], ["doua\nranduri"],
+    Array.from({ length: 51 }, (_, i) => "punct " + i),
+  ];
+  for (const subtasks of bad) {
+    const r = buildExternalTask({ request: request({ payload: Object.assign({}, request().payload, { subtasks }) }), now: NOW });
+    assert.deepEqual(r, { ok: false, reason: "invalid_subtasks" }, JSON.stringify(subtasks).slice(0, 40));
+  }
+  const most = buildExternalTask({ request: request({ payload: Object.assign({}, request().payload, { subtasks: Array.from({ length: 50 }, (_, i) => "punct " + i) }) }), now: NOW });
+  assert.equal(most.task.subtasks.length, 50);
+});
+
+test("the links the client sent are remembered on the task, so links added later can be told apart", () => {
+  const payload = Object.assign({}, request().payload, { links: ["https://example.com/brief", "ftp://x", "https://example.com/logo.png"] });
+  const r = buildExternalTask({ request: request({ payload }), now: NOW });
+  assert.deepEqual(r.task.links, ["https://example.com/brief", "https://example.com/logo.png"]);
+  assert.deepEqual(r.task._external.links, ["https://example.com/brief", "https://example.com/logo.png"]);
+  const none = buildExternalTask({ request: request({ payload: { title: "Fara linkuri" } }), now: NOW });
+  assert.deepEqual(none.task._external.links, []);
+});
+
+test("subtasks: a point may carry its shop, SKUs, CPA limit and target; the team reads them in the point's text", () => {
+  const payload = Object.assign({}, request().payload, { subtasks: [
+    { text: " Set 4 covorase de baie ", shop: "Ofertele zilei", sku: ["HA-0097", "HA-1177"], cpa_max: 45, target: 20, target_unit: "bucati pe zi" },
+    { text: "Fata de masa", cpa_max: 60.5, sku: "HA-0592", target: 3 },
+    "Simplu",
+  ] });
+  const r = buildExternalTask({ request: request({ payload }), now: NOW });
+  assert.equal(r.ok, true);
+  const [a, b, c] = r.task.subtasks;
+  assert.equal(a.text, "Set 4 covorase de baie [Ofertele zilei | SKU HA-0097, HA-1177 | CPA max 45 lei | obiectiv 20 bucati pe zi]");
+  assert.deepEqual(a._ext, { text: "Set 4 covorase de baie", shop: "Ofertele zilei", sku: ["HA-0097", "HA-1177"], cpa_max: 45, target: 20, target_unit: "bucati pe zi" });
+  assert.equal(a.done, false);
+  assert.equal(b.text, "Fata de masa [SKU HA-0592 | CPA max 60.5 lei | obiectiv 3]");
+  assert.deepEqual(b._ext, { text: "Fata de masa", sku: ["HA-0592"], cpa_max: 60.5, target: 3 });
+  assert.deepEqual(Object.keys(c).sort(), ["done", "id", "text"], "a plain text point holds nothing else");
+  assert.equal(new Set(r.task.subtasks.map((s) => s.id)).size, 3);
+});
+
+test("subtasks: a point with a field that breaks the rules refuses the task", () => {
+  const bad = [
+    { shop: "Zafra" }, { text: "" }, { text: "ok", shop: "" }, { text: "ok", shop: 5 }, { text: "ok", shop: "x".repeat(101) },
+    { text: "ok", sku: [] }, { text: "ok", sku: ["doua\nranduri"] }, { text: "ok", sku: [""] }, { text: "ok", sku: ["x".repeat(65)] },
+    { text: "ok", sku: Array.from({ length: 21 }, (_, i) => "S" + i) }, { text: "ok", sku: 7 },
+    { text: "ok", cpa_max: 0 }, { text: "ok", cpa_max: "45" }, { text: "ok", cpa_max: -1 }, { text: "ok", cpa_max: Infinity }, { text: "ok", cpa_max: 1000001 },
+    { text: "ok", target: 0 }, { text: "ok", target: "20" }, { text: "ok", target_unit: "bucati" }, { text: "ok", target: 5, target_unit: "" },
+    { text: "ok", target: 5, target_unit: "x".repeat(41) }, null, 5, ["x"],
+  ];
+  for (const point of bad) {
+    const r = buildExternalTask({ request: request({ payload: Object.assign({}, request().payload, { subtasks: ["bun", point] }) }), now: NOW });
+    assert.deepEqual(r, { ok: false, reason: "invalid_subtasks" }, JSON.stringify(point).slice(0, 50));
+  }
 });

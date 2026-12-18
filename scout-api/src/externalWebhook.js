@@ -1,4 +1,5 @@
-// Tells an external source that the status of one of its tasks changed.
+// Tells an external source that the status of one of its tasks changed, or
+// that one of its points was ticked (for a source that asked for those).
 //
 // The address and the signing secret are set by us in intake.sources, never by
 // the caller. Each call is an HTTPS POST of a small JSON body. It carries the
@@ -112,17 +113,18 @@ export async function deliverPendingEvents({ store, send = postJson, resolve = l
     const safe = await checkWebhookUrl(e.webhook_url, resolve);
     if (!safe.ok) { await retry(safe.reason); continue; }
 
-    const body = JSON.stringify({
-      event: "task.status_changed",
-      event_id: Number(e.id),
-      id: e.task_id,
-      external_id: e.external_id || null,
-      status: e.to_status,
-      previous_status: e.from_status,
-      at: e.at instanceof Date ? e.at.toISOString() : e.at,
-      // The task as GET /external/v1/tasks/{ref} returns it, at the time of sending.
-      task: e.state || null,
-    });
+    const at = e.at instanceof Date ? e.at.toISOString() : e.at;
+    // `task` is the task as GET /external/v1/tasks/{ref} returns it, at the time of sending.
+    const message = e.kind === "subtask"
+      ? {
+          event: "task.subtask_changed", event_id: Number(e.id), id: e.task_id, external_id: e.external_id || null,
+          status: e.to_status, at, subtask: (e.detail && e.detail.subtask) || null, task: e.state || null,
+        }
+      : {
+          event: "task.status_changed", event_id: Number(e.id), id: e.task_id, external_id: e.external_id || null,
+          status: e.to_status, previous_status: e.from_status, at, task: e.state || null,
+        };
+    const body = JSON.stringify(message);
     // The send time of this attempt, so a retry hours later is still fresh for the receiver.
     const sentAt = String(Math.floor(now().getTime() / 1000));
     let status;
@@ -152,7 +154,7 @@ export function createWebhookStore(pool) {
     // Only sources with an address get calls; events older than two days are left alone.
     async fetchUndelivered(limit) {
       const res = await pool.query(
-        `SELECT e.id, e.task_id, st.external_id, st.state, e.from_status, e.to_status, e.at, e.attempts, s.webhook_url, s.webhook_secret
+        `SELECT e.id, e.task_id, st.external_id, st.state, e.kind, e.detail, e.from_status, e.to_status, e.at, e.attempts, s.webhook_url, s.webhook_secret
            FROM intake.task_events e
            JOIN intake.sources s ON s.source = e.source
            LEFT JOIN intake.task_state st ON st.task_id = e.task_id

@@ -224,9 +224,9 @@ test("status: a cancelled task answers 409 task_cancelled, whether it is seen at
   assert.equal(late.logs.at(-1).result, "task_cancelled");
 });
 
-test("status: a value other than Done answers 422 and nothing is queued; no verdict in time answers 202", async (t) => {
+test("status: a value the client cannot set answers 422 and nothing is queued; no verdict in time answers 202", async (t) => {
   const s = await start(t, {}, FAST);
-  const bad = await s.call("POST", "/tasks/W-2580/status", { status: "In Progress" });
+  const bad = await s.call("POST", "/tasks/W-2580/status", { status: "Review" });
   assert.equal(bad.status, 422);
   assert.deepEqual((await bad.json()).fields.map((f) => f.field), ["status"]);
   assert.equal((await s.call("POST", "/tasks/W-2580/status")).status, 422, "the status is required");
@@ -236,6 +236,73 @@ test("status: a value other than Done answers 422 and nothing is queued; no verd
   const res = await slow.call("POST", "/tasks/W-2580/status", { status: "Done" });
   assert.equal(res.status, 202);
   assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "accepted" });
+});
+
+test("subtasks: sent at creation they reach the database; changed later they wait for the result like any edit", async (t) => {
+  const s = await start(t, {}, FAST);
+  const created = await s.call("POST", "/tasks", { title: "27 de produse", subtasks: ["Set 4 covorase - OZ", "Fata de masa - RB"] });
+  assert.equal(created.status, 201);
+  assert.deepEqual(s.calls.submit[0].payload.subtasks, ["Set 4 covorase - OZ", "Fata de masa - RB"]);
+  const edited = await s.call("PATCH", "/tasks/W-2580", { subtasks: ["Set 4 covorase - OZ"] });
+  assert.equal(edited.status, 200);
+  assert.deepEqual(await edited.json(), { id: TASK.id, change_id: 7, status: "applied" });
+  assert.deepEqual(s.calls.submitChange[0].change, { kind: "update", subtasks: ["Set 4 covorase - OZ"] });
+  assert.equal(s.calls.changeOutcome.length, 1);
+  const bad = await s.call("POST", "/tasks", { title: "x", subtasks: ["ok", ""] });
+  assert.equal(bad.status, 422);
+  assert.deepEqual((await bad.json()).fields.map((f) => f.field), ["subtasks[1]"]);
+});
+
+test("reopen: In Progress with a reason answers 200 once the task is moved; without a reason 422", async (t) => {
+  const s = await start(t, {}, FAST);
+  const res = await s.call("POST", "/tasks/W-2580/status", { status: "In Progress", comment: "Reclama nu ruleaza" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "applied" });
+  assert.deepEqual(s.calls.submitChange[0].change, { kind: "status", status: "In Progress", comment: "Reclama nu ruleaza" });
+  const bare = await s.call("POST", "/tasks/W-2580/status", { status: "In Progress" });
+  assert.equal(bare.status, 422);
+  assert.deepEqual((await bare.json()).fields.map((f) => f.field), ["comment"]);
+  assert.equal(s.calls.submitChange.length, 1);
+});
+
+test("reopen: a task that is not Done answers 409 task_not_done with its status", async (t) => {
+  const s = await start(t, { changeOutcome: () => ({ result: "ok", status: "rejected", error: "task_not_done", task_status: "Review" }) }, FAST);
+  const res = await s.call("POST", "/tasks/W-2580/status", { status: "In Progress", comment: "x" });
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: "task_not_done", status: "Review" });
+  assert.equal(s.logs.at(-1).result, "task_not_done");
+});
+
+test("subtask: POST /tasks/{ref}/subtasks/{id}/done closes the point and answers 200 once it is ticked", async (t) => {
+  const s = await start(t, {}, FAST);
+  const res = await s.call("POST", "/tasks/W-2580/subtasks/smxsrs5zw1/done", undefined, { ip: "203.0.113.7" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { id: TASK.id, change_id: 7, status: "applied" });
+  assert.deepEqual(s.calls.submitChange, [{
+    keySha256: KEY_SHA, ref: "W-2580", change: { kind: "subtask", done: true, subtask_id: "smxsrs5zw1" }, remoteIp: "203.0.113.7",
+  }]);
+  assert.equal(s.calls.changeOutcome.length, 1);
+  assert.equal(s.logs.at(-1).kind, "subtask");
+  assert.equal((await s.call("POST", "/tasks/W-2580/subtasks/smxsrs5zw1/done", {})).status, 200, "an empty JSON body is fine too");
+});
+
+test("subtask: an unknown point answers 404; a cancelled task 409; other paths and methods are refused", async (t) => {
+  const missing = await start(t, { changeOutcome: () => ({ result: "ok", status: "rejected", error: "subtask_not_found", task_status: "To Do" }) }, FAST);
+  const a = await missing.call("POST", "/tasks/W-2580/subtasks/nuexista/done");
+  assert.equal(a.status, 404);
+  assert.deepEqual(await a.json(), { error: "not_found" });
+  const cancelled = await start(t, { submitChange: () => ({ result: "task_cancelled", source: "arona" }) }, FAST);
+  assert.equal((await cancelled.call("POST", "/tasks/W-2580/subtasks/p1/done")).status, 409);
+  const s = await start(t, {}, FAST);
+  for (const path of ["/tasks/W-2580/subtasks", "/tasks/W-2580/subtasks/p1", "/tasks/W-2580/subtasks/p1/undone", "/tasks/W-2580/subtasks/p 1/done",
+    "/tasks/W-2580/subtasks/" + "x".repeat(41) + "/done", "/tasks/W-2580/subtasks/p1/done/x", "/tasks/W-2580/comments/p1/done"]) {
+    assert.equal((await s.call("POST", encodeURI(path))).status, 404, path);
+  }
+  const get = await s.call("GET", "/tasks/W-2580/subtasks/p1/done");
+  assert.equal(get.status, 405);
+  assert.equal(get.headers.get("allow"), "POST");
+  assert.equal((await s.call("POST", "/tasks/W-2580/subtasks/p1/done", { done: false })).status, 422);
+  assert.equal(s.calls.submitChange.length, 0);
 });
 
 test("edit: a task the team already picked up answers 409 task_not_editable with its status", async (t) => {
