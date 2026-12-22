@@ -254,7 +254,11 @@ curl -X PATCH https://34-62-56-73.nip.io/external/v1/tasks/W-2580 \
 - `at`: momentul schimbarii de status
 - `task`: taskul in formatul de la `GET /tasks/W-2580`, la momentul trimiterii
 
-La cerere, primiti la aceeasi adresa si o notificare la fiecare punct bifat sau debifat:
+Notificarea pentru puncte se porneste la cerere:
+
+1. Receptorul vostru citeste campul `event` si trateaza separat `task.status_changed` si `task.subtask_changed`
+2. Ne scrieti ca este pregatit
+3. O pornim si primiti la aceeasi adresa o notificare la fiecare punct bifat sau debifat:
 
 ```json
 {
